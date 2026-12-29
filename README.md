@@ -75,7 +75,45 @@ On 20 synthetic cases with 2,000 devices each, this is how often the planted dev
 - The test is circular. The same author wrote the score and the synthetic offender, who always goes inactive.
 - Only about 4 devices per case were near two or more incidents (12 at most), so the ranking task was easy. With 10,000 devices, a 4-case check averaged about 9. A city would produce far more.
 - CellTrace does not recognise responders by itself.
-- An offender who leaves the phone at home, uses a new phone or never goes inactive is not tested.
+
+### Harder cases
+
+```bash
+.venv/bin/python stress_test.py 30
+```
+
+Each case adds innocent devices that stop being used, visit two or three incident areas by chance, or respond to every incident. About 20 devices per case were near two or more incidents. Results for 30 cases, before any change to the score, as *ranked first / in the top five*:
+
+| Offender | Most incidents | Simple rule | CellTrace score | Chance |
+|---|---|---|---|---|
+| Goes inactive (easy case) | 6 / 25 | 30 / 30 | 27 / 30 | 1.5 / 7.5 |
+| Stays active | 3 / 20 | 2 / 20 | 4 / 21 | 1.5 / 7.5 |
+| Lives near one incident | 6 / 22 | 5 / 22 | 0 / 13 | 1.5 / 7.5 |
+| Burner phone | 7 / 23 | 7 / 23 | 8 / 26 | 1.5 / 7.5 |
+| Stays active, one incident not recorded | 0 / 3 | 0 / 3 | 0 / 4 | 1.5 / 7.3 |
+| New SIM for each incident | 0 / 0 | 0 / 0 | 0 / 0 | not listed |
+| Phone left at home | 0 / 0 | 0 / 0 | 0 / 0 | not listed |
+| Records only near incident times | 5 / 19 | 5 / 19 | 5 / 24 | 1.5 / 7.5 |
+
+What this shows:
+
+- No method reliably ranks the offender first unless the phone goes inactive.
+- The score puts an offender who lives near an incident lower than a simple count does, because it treats presence there as routine.
+- A new SIM for each incident hides the offender completely.
+- When the phone was left at home, the list still held about 20 innocent devices. A lead list does not mean the offender is in it.
+- In a separate check, the tower nearest to an incident was outside its estimated coverage in 15 of 270 cases, so records there are missed.
+
+The background amounts are guesses. Do not tune the score on seeds 1000 to 1029 and then report those results. Use new seeds with `--first-seed`.
+
+To let someone else design a case without seeing the score, create a population with no offender, ask them to add one, then score it:
+
+```bash
+.venv/bin/python stress_test.py --template blind-case
+```
+
+```bash
+.venv/bin/python stress_test.py --case blind-case
+```
 
 ## Not ready for real case data
 

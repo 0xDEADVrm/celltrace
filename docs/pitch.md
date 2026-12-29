@@ -39,7 +39,7 @@ An officer must be able to explain and repeat a score. Fixed rules give the same
 A score is only a review order. Each lead shows points against, and a phone does not prove who held it. In our tests, a responder reached the shortlist in every case until an officer excluded that device.
 
 **How accurate is it on real data?**
-We do not know. We tested only on data we generated, and a simple rule ranked the planted device first in 19 of 20 cases against 17 for our score. The next step is authorised, anonymised records from closed cases.
+We do not know. We tested only on data we generated, and a simple rule ranked the planted device first in 19 of 20 cases against 17 for our score. In harder tests, an offender who kept using the phone was ranked first in only 4 of 30 cases, and in the top five in 21. The next step is authorised, anonymised records from closed cases.
 
 **What stops an officer from hiding a suspect's phone with an exclusion?**
 The reason, name and time are logged and appear in every report. One officer can still do it alone, so real use needs a second approval.
