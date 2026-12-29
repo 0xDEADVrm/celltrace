@@ -1,5 +1,7 @@
 # CellTrace
 
+[![Tests](https://github.com/0xDEADVrm/celltrace/actions/workflows/tests.yml/badge.svg)](https://github.com/0xDEADVrm/celltrace/actions/workflows/tests.yml)
+
 **Agentic AI that shows the case for and against every cell tower lead.**
 
 When linked crimes happen in several places, investigators look for phones that were near more than one. Many innocent people match too. CellTrace turns tower records into a shortlist that an officer can question, with the reasons, the points against and the source rows for each device.

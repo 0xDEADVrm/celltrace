@@ -79,6 +79,8 @@ Shows Android phones on the map a few seconds after each reading, but only phone
 .venv/bin/python -m pytest -q
 ```
 
+GitHub runs the same tests on every push to `main` and on every pull request.
+
 ```bash
 .venv/bin/python evaluate.py 20
 ```
