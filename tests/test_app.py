@@ -386,3 +386,70 @@ def test_routine_check_counts_real_days(demo):
                     seen = sum(any(main.get(e.device, e.device) == d and e.tower_id in towers[str(i.id)]
                                    for e in windows[k]) for k in days)
                     assert result[str(i.id)] == {"other_days_present": seen, "days_compared": len(days)}
+
+
+class FakeModel:
+    """Answers like a model, chosen by what the request is for."""
+
+    def __init__(self, monkeypatch, plan=None, pick=None, tool=None, during=None):
+        self.plan, self.pick, self.tool, self.during = plan, pick, tool, during
+        monkeypatch.setattr(llm, "enabled", lambda: True)
+        monkeypatch.setattr(llm, "ask", self.ask)
+
+    def ask(self, system, user, schema):
+        if "steps" in schema["properties"]:
+            return self.plan
+        if "tool" in schema["properties"]:
+            return {"tool": self.tool}
+        if self.during:
+            self.during()
+        names = schema["properties"]["devices"]["items"]["properties"]["device"]["enum"]
+        return {"devices": [{"device": d} | self.pick for d in names]} if self.pick else None
+
+
+FULL = {"steps": [{"tool": p[0], "rationale": "Eliminate the guilty", "radius_m": 3000, "window_min": 1} for p in agent.PLAN]}
+
+
+def test_model_plan_uses_fixed_wording_and_limits(demo, monkeypatch):
+    FakeModel(monkeypatch, plan=FULL)
+    client.post(f"/api/cases/{demo}/investigate")
+    s = steps(demo)
+    assert s[0]["planner"].startswith("Local model") and [x["rationale"] for x in s] == [p[2] for p in agent.PLAN]
+    assert s[0]["args"] == {"radius_m": 600} and s[1]["args"] == {"window_min": 15}
+
+
+@pytest.mark.parametrize("pick,used", [
+    ({"for": [1], "against": [1, 2]}, True), ({"for": [1], "against": [99]}, False), ({"for": [0], "against": [1]}, False),
+    ({"for": [], "against": [1]}, False), ({"for": [1]}, False), ({"for": ["guilty"], "against": [1]}, False)])
+def test_report_only_contains_recorded_facts(demo, monkeypatch, pick, used):
+    FakeModel(monkeypatch, plan=FULL, pick=pick)
+    investigate(demo)
+    r, leads = steps(demo)[-1]["result"], view(demo)["leads"][:3]
+    assert ("chosen by local model" in r["author"]) == used and ("not usable" in r["author"]) != used
+    text = r["narrative"]
+    for x in leads if used else leads[:1]:
+        assert x["reasons"][0] in text and x["counter"][0] in text
+        text = text.replace(f"{x['device']} has a triage score of {x['score']:g} out of 100.", "")
+        for fact in sorted(x["reasons"] + x["counter"], key=len, reverse=True):
+            text = text.replace(fact, "")
+    assert "DEV-" not in text and "guilty" not in text
+
+
+def test_unsupported_question_is_refused(demo, monkeypatch):
+    FakeModel(monkeypatch, tool="unsupported")
+    r = client.post(f"/api/cases/{demo}/ask", json={"question": "Who is guilty?"})
+    assert r.status_code == 409 and "I can answer" in r.json()["detail"]
+
+
+def test_other_people_can_work_while_the_model_thinks(demo, monkeypatch):
+    """An exclusion approved during the draft must succeed, and must stop the outdated draft."""
+    fake = FakeModel(monkeypatch, plan=FULL, pick={"for": [1], "against": [1]})
+    client.post(f"/api/cases/{demo}/investigate")
+    s = steps(demo)
+    for x in s[:-1]:
+        assert decide(x).status_code == 200
+    done = []
+    fake.during = lambda: done.append(exclude(demo, view(demo)["leads"][-1]["device"]).status_code)
+    r = decide(s[-1])
+    assert done == [200] and r.status_code == 409 and "Exclusions changed" in r.json()["detail"]
+    assert steps(demo)[-1]["status"] == "proposed" and client.post(f"/api/cases/{demo}/verify").json()["ok"]

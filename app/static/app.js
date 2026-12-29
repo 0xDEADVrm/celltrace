@@ -3,9 +3,11 @@ const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};
 const num = n => Number(n).toLocaleString('en-IN');
 const when = ts => new Date(ts * 1000).toLocaleString('en-IN', {timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short'});
 let S = null, towers = [], tab = 'agent', selected = null, charts = [], busy = false, me = null;
+let slow = false; // true when a local model may take a minute
+const thinking = () => slow && toast('The local model is working. This can take a minute or more…', 300000);
 const officer = () => me?.role === 'officer';
 
-function toast(t) { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => e.classList.remove('on'), 4500); }
+function toast(t, ms = 4500) { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => e.classList.remove('on'), ms); }
 async function api(url, body, method) {
   const form = body instanceof FormData;
   const r = await fetch(url, body === undefined ? {} : {method: method || 'POST', body: form ? body : JSON.stringify(body), headers: form ? {} : {'Content-Type': 'application/json'}});
@@ -17,7 +19,7 @@ async function api(url, body, method) {
 async function act(fn, msg) {
   if (busy) return;
   busy = true; document.body.style.cursor = 'progress';
-  try { await fn(); if (msg) toast(msg); } catch (e) { toast(e.message); }
+  try { await fn(); if (msg) toast(msg); else if ($('#toast').textContent.startsWith('The local model')) $('#toast').classList.remove('on'); } catch (e) { toast(e.message); }
   busy = false; document.body.style.cursor = '';
 }
 
@@ -67,10 +69,10 @@ const VIEWS = {
     <h3>Ask about this case</h3><form id="ask"><div class="row"><input class="grow" name="q" required minlength="3" placeholder="Example: Why is DEV-… ranked?" aria-label="Question"><button>Ask</button></div></form>` : '<p class="dim">You can view this case. Only its officer can run the investigation.</p>'}
     ${list.map((r, i) => { const next = r.find(s => s.status === 'proposed'); return `<h3>${r[0].question ? 'Question' : `Investigation run ${r[0].run}`} <small>${esc(r[0].planner)}</small></h3>${i > 3 ? `<details><summary>Show</summary>` : ''}${r.map(s => stepCard(s, s === next)).join('')}${i > 3 ? '</details>' : ''}`; }).join('') || '<p class="dim">No steps yet. The agent proposes, and nothing runs until the officer approves it.</p>'}`;
     if (!officer()) return;
-    $('#go').onclick = () => act(async () => { await api(`/api/cases/${S.case.id}/investigate`, {}); await refresh(); });
+    $('#go').onclick = () => act(async () => { thinking(); await api(`/api/cases/${S.case.id}/investigate`, {}); await refresh(); });
     $('#addinc').onclick = incidentForm;
-    $('#ask').onsubmit = e => { e.preventDefault(); const q = e.target.q.value; act(async () => { await api(`/api/cases/${S.case.id}/ask`, {question: q}); await refresh(); }); };
-    panel.querySelectorAll('[data-step]').forEach(b => b.onclick = () => act(async () => { try { await api(`/api/steps/${b.dataset.step}/decide`, {approve: !!b.dataset.ok}); } finally { await refresh(); } }));
+    $('#ask').onsubmit = e => { e.preventDefault(); const q = e.target.q.value; act(async () => { thinking(); await api(`/api/cases/${S.case.id}/ask`, {question: q}); await refresh(); }); };
+    panel.querySelectorAll('[data-step]').forEach(b => b.onclick = () => act(async () => { if (S.steps.find(s => s.id === +b.dataset.step).tool === 'draft_report' && b.dataset.ok) thinking(); try { await api(`/api/steps/${b.dataset.step}/decide`, {approve: !!b.dataset.ok}); } finally { await refresh(); } }));
   },
   leads() {
     const pending = d => S.exclusions.some(e => e.device === d && e.status === 'pending');
@@ -186,7 +188,7 @@ async function refresh(id) {
   const y = panel.scrollTop; show(tab); panel.scrollTop = changed ? 0 : y;
 }
 async function start() {
-  me = await api('/api/me');
+  me = await api('/api/me'); slow = me.planner.startsWith('Local model');
   $('#login').hidden = true; $('#planner').textContent = me.planner; $('#who').textContent = me.name.endsWith(`(${me.role})`) ? me.name : `${me.name}, ${me.role}`;
   $('#new').hidden = $('#demo').hidden = !officer(); if (!officer()) tab = 'leads';
   await refresh();

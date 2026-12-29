@@ -16,7 +16,7 @@ This assumes about 5 minutes. Check the organisers' time limit first.
 
 ## Live demo
 
-Before you go on: start the app and load the demo case as the officer. Sign in as the supervisor in a private window, because one browser window holds one login. Sign in shortly before your slot, since sessions end after an hour without use. Keep the slides open as a backup.
+Before you go on: start the app and load the demo case as the officer. Sign in as the supervisor in a private window, because one browser window holds one login. Sign in shortly before your slot, since sessions end after an hour without use. If you use the language model, run `python -m app.check_llm` first and ask one question to warm it up. A plan can take most of a minute, so talk through the map while you wait, or use the rules for a short slot. Keep the slides open as a backup.
 
 1. Show the synthetic data banner and the map.
 2. Propose a plan. Read one step aloud, then approve all seven.
@@ -34,7 +34,13 @@ If time is short, skip step 4. If anything fails, go to the screenshot slides an
 Finding phones near several crimes is not new. Our focus is the shortlist: every lead shows the case for and against it, with its source rows. Do not say "first" or "only", because we have not compared CellTrace with the tools police already use.
 
 **What makes it agentic?**
-The agent plans steps, picks tools, runs them after approval, links evidence, drafts the report and answers questions. By default the planning uses rules. A local language model can plan, route questions and write the summary. *Before the event, test this with a real model and update this answer.*
+The agent plans steps, picks tools, runs them after approval, links evidence, drafts the report and answers questions. A local language model (Llama 3.1 8B) can plan the steps, choose the tool for a question and pick the key points for the report. It runs on our own machine, so no case data leaves it. If its answer fails a check, fixed rules take over.
+
+**Does the plan change from case to case?**
+Not much yet. In our tests the model chose the same seven steps each time, with small freedom over settings. A plan that adapts to results is our next step.
+
+**Why does the model not write the report?**
+We tried it. The text read well, but two of three summaries contained mistakes and still passed our checks. Now the model picks from recorded facts and the wording is fixed.
 
 **Why not let the language model score devices?**
 An officer must be able to explain and repeat a score. Fixed rules give the same result each time.

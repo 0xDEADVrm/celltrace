@@ -12,4 +12,4 @@ Files are hashed with SHA-256, and actions are recorded in a linked audit log. I
 
 We tested 30 synthetic cases for each type of offender behaviour. An offender who changed SIM for each crime was in the top five in all 30, compared with 21 for a simple rule, but ranked first in only 10. CellTrace cannot find an offender who leaves the phone at home, and it has not been tested on real records. It supports an officer's judgement and does not identify a suspect.
 
-**Technology:** Python, FastAPI, SQLAlchemy, SQLite, Leaflet and Chart.js. Planning is rule-based by default, with an optional local language model that has not yet been tested with a real model.
+**Technology:** Python, FastAPI, SQLAlchemy, SQLite, Leaflet and Chart.js. A local language model (tested with Llama 3.1 8B through Ollama) can plan the steps, route questions and pick key points. Fixed rules do this when no model is running.

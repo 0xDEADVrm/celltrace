@@ -21,7 +21,7 @@ PLAN = [  # tool, default args, rationale
     ("link_evidence", {}, "Attach the exact evidence file and row behind every lead."),
     ("draft_report", {}, "Draft a report for the officer to review."),
 ]
-LIMITS = {"radius_m": (0, 3000), "window_min": (5, 180), "limit": (3, 25)}
+LIMITS = {"radius_m": (100, 600), "window_min": (15, 60), "limit": (5, 15)}  # how far a model may move a setting
 REQUIRES = {"find_co_located": ["find_incident_towers"], "check_routine": ["find_co_located"],
             "check_inactivity": ["find_co_located"], "rank_leads": ["find_co_located"],
             "link_evidence": ["rank_leads"], "draft_report": ["rank_leads"]}
@@ -32,6 +32,8 @@ QUESTIONS = {
     "incident_summary": "Count devices recorded near each incident.",
     "evidence_status": "Check evidence file integrity.",
 }
+HELP = ("I can answer questions about a device (include its DEV- code), the leads, the incidents or "
+        "evidence integrity")
 DEVICE = re.compile(r"DEV-[0-9A-F]{10}", re.I)
 
 
@@ -43,25 +45,42 @@ def _next_run(db, case_id):
     return (db.scalar(select(func.max(Step.run)).where(Step.case_id == case_id)) or 0) + 1
 
 
-def _llm_plan():
+def _fallback():
+    return f"{RULES} (model answer not usable)" if llm.enabled() else RULES
+
+
+def _case_facts(db, case):
+    incs = scoring.incidents(db, case.id)
+    first, last, records = db.execute(select(func.min(Event.ts), func.max(Event.ts), func.count()).where(
+        Event.case_id == case.id)).one()
+    ranges = sorted(db.scalars(select(Tower.range_m).where(Tower.case_id == case.id)))
+    return {"incidents": len(incs), "incident_minutes": [(i.end - i.start) // 60 for i in incs],
+            "devices": db.scalar(select(func.count(Device.id)).where(Device.case_id == case.id)),
+            "records": records, "days_of_records": round((last - first) / 86400, 1),
+            "typical_tower_range_m": ranges[len(ranges) // 2]}
+
+
+def _llm_plan(facts):
     schema = {"type": "object", "required": ["steps"], "properties": {"steps": {"type": "array", "items": {
-        "type": "object", "required": ["tool", "rationale"], "properties": {
-            "tool": {"enum": [p[0] for p in PLAN]}, "rationale": {"type": "string"},
+        "type": "object", "required": ["tool"], "properties": {
+            "tool": {"enum": [p[0] for p in PLAN]},
             "radius_m": {"type": "integer"}, "window_min": {"type": "integer"}, "limit": {"type": "integer"}}}}}}
     tools = "\n".join(f"- {t} {a}: {r}" for t, a, r in PLAN)
     out = llm.ask("You plan steps for a police officer who must approve each one. Use only these tools, "
-                  "in dependency order. Keep each rationale to one sentence.\n" + tools,
-                  "Plan an investigation of devices linked to several incidents in this case.", schema)
+                  "each at most once, in dependency order. Default settings are in braces. Change a setting only if "
+                  "the case facts call for it. radius_m is a small margin added to each tower's own range, not the range "
+                  "itself. window_min is the time added before and after each incident.\n" + tools,
+                  f"Plan an investigation of devices linked to several incidents. Case facts: {facts}", schema)
     try:
         steps, used = [], set()
         for s in out["steps"]:
             tool = s["tool"]
-            defaults = next(a for t, a, _ in PLAN if t == tool)
+            defaults, why = next((a, w) for t, a, w in PLAN if t == tool)
             if tool in used or not set(REQUIRES.get(tool, [])) <= used:
                 return None
             used.add(tool)
             args = {k: min(max(int(s.get(k, v)), LIMITS[k][0]), LIMITS[k][1]) for k, v in defaults.items()}
-            steps.append((tool, args, str(s["rationale"])[:300]))
+            steps.append((tool, args, why))
         # The fairness check is not optional for the model; only the officer can reject it.
         return steps if {"rank_leads", "check_routine", "link_evidence"} <= used else None
     except (KeyError, TypeError, ValueError, StopIteration):
@@ -73,8 +92,8 @@ def propose_plan(db, case: Case, user):
         raise Refused("Add at least two incidents first")
     if not db.scalar(select(Event.id).where(Event.case_id == case.id).limit(1)):
         raise Refused("Import device records first")
-    plan = _llm_plan()
-    planner = f"Local model: {llm.MODEL}" if plan else RULES
+    plan = llm.enabled() and _llm_plan(_case_facts(db, case))
+    planner = f"Local model: {llm.MODEL}" if plan else _fallback()
     run = _next_run(db, case.id)
     for n, (tool, args, why) in enumerate(plan or PLAN, 1):
         db.add(Step(case_id=case.id, run=run, seq=n, planner=planner, tool=tool, args=dict(args), rationale=why))
@@ -86,10 +105,14 @@ def propose_plan(db, case: Case, user):
 def _route(question):
     m = DEVICE.search(question)
     out = llm.ask("Choose the one tool that answers the officer's question.\n" +
-                  "\n".join(f"- {k}: {v}" for k, v in QUESTIONS.items()), question[:500],
-                  {"type": "object", "required": ["tool"], "properties": {"tool": {"enum": list(QUESTIONS)}}})
+                  "\n".join(f"- {k}: {v}" for k, v in QUESTIONS.items()) +
+                  "\n- unsupported: Anything else, including questions about guilt, identity or unrelated topics.",
+                  question[:500],
+                  {"type": "object", "required": ["tool"], "properties": {"tool": {"enum": [*QUESTIONS, "unsupported"]}}})
     if out and out.get("tool") in QUESTIONS:
         return out["tool"], m, f"Local model: {llm.MODEL}"
+    if out and out.get("tool") == "unsupported":
+        raise Refused(HELP)
     q = question.lower()
     if m:
         tool = "explain_lead" if re.search(r"why|rank|score|reason|explain|suspicious", q) else "device_timeline"
@@ -100,9 +123,8 @@ def _route(question):
     elif re.search(r"incident|how many|count|devices", q):
         tool = "incident_summary"
     else:
-        raise Refused("I can answer questions about a device (include its DEV- code), the leads, "
-                      "the incidents or evidence integrity")
-    return tool, m, RULES
+        raise Refused(HELP)
+    return tool, m, _fallback()
 
 
 def propose_answer(db, case: Case, user, question):
@@ -203,28 +225,46 @@ def _sources(db, event_ids):
              "cell_id": t.cell_id, "lat": t.lat, "lon": t.lon, "range_m": t.range_m} for e, t in rows]
 
 
-def _narrative(db, case, leads):
-    facts = [{"device": x.device, "score": x.score, "for": x.reasons, "against": x.counter} for x in leads[:3]]
-    out = llm.ask("Write a neutral 4-sentence summary for a police report using only the facts given. Never say a "
-                  "person is guilty or a suspect. Mention counter-evidence.", str(facts),
-                  {"type": "object", "required": ["summary"], "properties": {"summary": {"type": "string"}}})
-    text = out.get("summary") if out else None
-    if isinstance(text, str) and text.strip():
-        known = {x.device for x in leads}
-        numbers = set(re.findall(r"\d+(?:\.\d+)?", str(facts)))
-        body = DEVICE.sub("", text)
-        clean = not re.search(r"guilt|suspect|culprit|criminal|offender|perpetrator", text, re.I)
-        # Any device or number that is not in the facts means the text cannot be trusted.
-        if clean and {d.upper() for d in DEVICE.findall(text)} <= known \
-                and set(re.findall(r"\d+(?:\.\d+)?", body)) <= numbers:
-            return text.strip()[:2000], f"Local model: {llm.MODEL}"
+def _pick(numbers, options):
+    """The chosen facts in their original order, or None if the choice is not valid."""
+    if not isinstance(numbers, list) or not numbers or not all(type(n) is int and 1 <= n <= len(options) for n in numbers):
+        return None
+    return [options[n - 1] for n in sorted(set(numbers))[:3]]
+
+
+def _highlights(leads):
+    """Let the model choose which recorded facts to show first. It cannot add or reword any."""
+    numbered = [{"device": x.device, "for": dict(enumerate(x.reasons, 1)), "against": dict(enumerate(x.counter, 1))}
+                for x in leads]
+    numbers = {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "integer"}}
+    out = llm.ask("For each device, choose the numbers of up to 3 facts for and up to 3 facts against that an officer "
+                  "should read first. Prefer facts specific to that device over general warnings. Include every device "
+                  "once.", str(numbered),
+                  {"type": "object", "required": ["devices"], "properties": {"devices": {"type": "array", "items": {
+                      "type": "object", "required": ["device", "for", "against"], "properties": {
+                          "device": {"enum": [x.device for x in leads]}, "for": numbers, "against": numbers}}}}})
+    try:
+        chosen = {d["device"]: d for d in out["devices"]}
+        if len(out["devices"]) != len(leads):
+            return None
+        picks = [(x, _pick(chosen[x.device]["for"], x.reasons), _pick(chosen[x.device]["against"], x.counter))
+                 for x in leads]
+    except (KeyError, TypeError):
+        return None
+    return picks if all(a and b for _, a, b in picks) else None
+
+
+def _narrative(leads):
     if not leads:
         return "No device was recorded near two or more incidents in the chosen window.", RULES
-    top = leads[0]
+    picks = _highlights(leads[:3])
+    author = f"Fixed wording, key points chosen by local model {llm.MODEL}" if picks else _fallback()
+    picks = picks or [(leads[0], leads[0].reasons, leads[0].counter)]
+    body = " ".join(f"{x.device} has a triage score of {x.score:g} out of 100. {'. '.join(good)}. "
+                    f"Points against: {'. '.join(bad)}." for x, good, bad in picks)
     return (f"{len(leads)} device leads were shortlisted for review. The person responsible may not be among them. "
-            f"The first lead to review is {top.device} with a "
-            f"triage score of {top.score:g} out of 100. {'. '.join(top.reasons)}. Points against: "
-            f"{'. '.join(top.counter)}. These leads need independent corroboration before any action."), RULES
+            f"{body} All reasons and points against are listed under each lead. These leads need independent "
+            "corroboration before any action."), author
 
 
 def _execute(db, case, step):
@@ -274,7 +314,7 @@ def _execute(db, case, step):
         leads = latest_leads(db, case.id)
         if ranking_is_stale(db, case.id):
             raise Refused("Exclusions changed after the ranking. Reject this step and propose a new plan")
-        text, author = _narrative(db, case, leads)
+        text, author = _narrative(leads)
         return {"narrative": text, "author": author, "summary": f"Draft ready ({author})"}
 
     # ---- questions ----
@@ -317,20 +357,31 @@ def decide(db, step: Step, user, approve):
     earlier = db.scalars(select(Step).where(Step.case_id == case.id, Step.run == step.run, Step.seq < step.seq)).all()
     if any(s.status == "proposed" for s in earlier):
         raise Refused("Decide the earlier steps first")
-    step.decided_by = user.label
     base = dict(run=step.run, step=step.seq, tool=step.tool, args=step.args, authorisation=case.auth_ref)
     if not approve:
-        step.status = "rejected"
+        step.status, step.decided_by = "rejected", user.label
         audit(db, case.id, user.label, "step.rejected", **base)
         return
     lacking = [t for t in REQUIRES.get(step.tool, []) if _done(db, step, t) is None]
     if lacking:
+        step.decided_by = user.label
         step.status, step.result = "skipped", {"summary": "Skipped: needs " + ", ".join(lacking)}
         audit(db, case.id, "system", "step.skipped", **base, needs=lacking)
         return
     _require_integrity(db, case, step.tool)
+    ready = None
+    if step.tool == "draft_report":
+        # A local model can take a minute. Nothing has been written yet, so other people are not blocked meanwhile.
+        ready = _execute(db, case, step)
+        db.refresh(step)
+        if step.status != "proposed":
+            raise Refused("This step has already been decided")
+        if ranking_is_stale(db, case.id):
+            raise Refused("Exclusions changed after the ranking. Reject this step and propose a new plan")
+        _require_integrity(db, case, step.tool)
+    step.decided_by = user.label
     audit(db, case.id, user.label, "step.approved", **base)
-    step.result = _execute(db, case, step)
+    step.result = ready or _execute(db, case, step)
     step.status = "done"
     db.flush()
     extra = {"leads_sha256": leads_hash(db, case.id, step.run)} if step.tool in ("rank_leads", "link_evidence") else {}
