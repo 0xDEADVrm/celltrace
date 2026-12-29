@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CellTrace</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/vendor/leaflet.css"><link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <strong>CellTrace</strong>
+  <select id="case" aria-label="Case"></select>
+  <button id="new">New case</button><button id="demo">Load demo case</button>
+  <span id="planner"></span>
+</header>
+<div id="banner" hidden></div>
+<main>
+  <section id="mapwrap"><div id="map"></div>
+    <div id="legend"><i class="k inc"></i>Incident <i class="k tow"></i>Tower <i class="k hit"></i>Selected device record, with estimated coverage
+    <label><input type="checkbox" id="tiles"> Street map (needs internet)</label></div>
+  </section>
+  <section id="side">
+    <nav role="tablist">
+      <button role="tab" data-t="agent">Investigate</button><button role="tab" data-t="leads">Leads</button>
+      <button role="tab" data-t="evidence">Evidence</button><button role="tab" data-t="towers">Towers</button>
+      <button role="tab" data-t="history">History</button><button role="tab" data-t="audit">Audit</button>
+    </nav>
+    <div id="panel" role="tabpanel"></div>
+  </section>
+</main>
+<dialog id="dlg"></dialog><div id="toast" role="status"></div>
+<script src="/static/vendor/leaflet.js"></script><script src="/static/vendor/chart.umd.js"></script>
+<script src="/static/app.js"></script>
+</body></html>

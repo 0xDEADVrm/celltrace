@@ -1,0 +1,29 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>CellTrace report: {{ case.title }}</title>
+<style>
+body{font:14px/1.5 system-ui,sans-serif;color:#191919;max-width:860px;margin:32px auto;padding:0 20px}
+h1{font-size:24px;margin:0}h2{font-size:17px;margin:28px 0 8px;border-bottom:1px solid #ccc}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:5px 8px 5px 0;border-bottom:1px solid #ddd;vertical-align:top}
+code{font-size:11px;word-break:break-all}.banner{border:2px solid #191919;padding:8px 12px;font-weight:600;margin:16px 0}
+.bad{border-color:#b3261e;color:#b3261e}article{break-inside:avoid;margin:16px 0}@media print{button{display:none}body{margin:0}}
+</style>
+<button onclick="print()">Print or save as PDF</button>
+<h1>{{ case.title }}</h1>
+<p>Officer: {{ case.officer }}<br>Authorisation reference: {{ case.auth_ref }}<br>Generated: {{ generated|ist }}</p>
+{% if synthetic %}<div class="banner">SYNTHETIC DATA. This report contains demonstration records, not real people or devices.</div>{% endif %}
+{% if not integrity_ok %}<div class="banner bad">INTEGRITY FAILURE. At least one evidence file has changed since collection. Do not rely on this report.</div>{% endif %}
+{% if not audit_chain.ok %}<div class="banner bad">AUDIT LOG FAILURE. The log was altered at entry {{ audit_chain.broken_at }}.</div>{% endif %}
+<h2>Summary</h2>
+{% if narrative %}<p>{{ narrative.narrative }}</p><p><small>Drafted by: {{ narrative.author }}. Requires officer review.</small></p>
+{% else %}<p>No approved draft is available for the current leads.</p>{% endif %}
+<h2>Incidents</h2><table><tr><th>Incident<th>Time<th>Location</tr>
+{% for i in incidents %}<tr><td>{{ i.label }}<td>{{ i.start|ist }} to {{ i.end|ist }}<td>{{ i.lat }}, {{ i.lon }}</tr>{% endfor %}</table>
+<h2>Device leads for review</h2>
+<p>The score is a triage priority from 0 to 100. It is not a probability of involvement, and it does not identify who held a device.</p>
+{% for x in leads %}<article><b>{{ x.rank }}. {{ x.device }}</b>, score {{ x.score }}, officer decision: <b>{{ x.status }}</b>{% if x.note %} ({{ x.note }}){% endif %}
+<table><tr><th style="width:50%">Reasons<th>Points against</tr><tr><td>{% for r in x.reasons %}{{ r }}.<br>{% endfor %}<td>{% for r in x.counter %}{{ r }}.<br>{% endfor %}</tr></table>
+<small>Sources: {% for s in x.sources %}{{ s.ref }} ({{ s.time }}, cell {{ s.cell_id }}){{ "; " if not loop.last }}{% else %}not linked{% endfor %}</small></article>
+{% else %}<p>No leads.</p>{% endfor %}
+<h2>Evidence and integrity</h2><table><tr><th>ID<th>File and source<th>SHA-256 at collection<th>Now</tr>
+{% for e in evidence %}<tr><td>E{{ e.id }}<td>{{ e.filename }}<br>{{ e.source }}<br>{{ e.uploaded|ist }}<td><code>{{ e.expected }}</code><td>{{ "Match" if e.ok else "CHANGED" }}</tr>{% endfor %}</table>
+<h2>Audit</h2><p>{{ audit_chain.entries }} linked entries. Latest entry hash:<br><code>{{ audit_head }}</code></p>
+<h2>Limits</h2><p>Tower positions may be crowd-sourced estimates, and coverage can span hundreds of metres or more. Hashes show whether a file changed after collection, not whether the original was accurate. This prototype report is not a legal certificate.</p></html>

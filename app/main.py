@@ -1,0 +1,303 @@
+import csv
+import io
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from jinja2 import Environment, FileSystemLoader
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from . import agent, llm, radio, scoring, synth
+from .db import Audit, Case, Device, Event, Evidence, Incident, Lead, Session, Signal, Step, Tower, now
+from .evidence import STORE, BadEvidence, audit, ingest, ist, verify_audit, verify_case
+
+HERE = Path(__file__).parent
+MAX_UPLOAD = 100 * 1024 * 1024
+app = FastAPI(title="CellTrace")
+# There is no login yet, so only local host names are served.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+pages = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=True)
+pages.filters["ist"] = ist
+
+
+@app.exception_handler(agent.Refused)
+@app.exception_handler(BadEvidence)
+def refused(_, e):
+    return JSONResponse({"detail": str(e)}, 409)
+
+
+@app.exception_handler(IntegrityError)
+def conflict(_, e):
+    return JSONResponse({"detail": "Another action was saved at the same moment. Try again"}, 409)
+
+
+def get_db():
+    with Session() as db:
+        yield db
+
+
+def get_case(case_id: int, db=Depends(get_db)):
+    case = db.get(Case, case_id)
+    if not case:
+        raise HTTPException(404, "Case not found")
+    return case
+
+
+def as_dict(row, *skip):
+    return {c.name: getattr(row, c.name) for c in row.__table__.columns if c.name not in skip}
+
+
+class NewCase(BaseModel):
+    title: str = Field(min_length=3, max_length=200)
+    officer: str = Field(min_length=2, max_length=100)
+    auth_ref: str = Field(min_length=3, max_length=100)
+
+
+class NewIncident(BaseModel):
+    label: str = Field(min_length=2, max_length=200)
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+    start: int
+    end: int
+
+
+class Decision(BaseModel):
+    approve: bool
+
+
+class Review(BaseModel):
+    status: str = Field(pattern="^(accepted|rejected)$")
+    note: str = Field(min_length=3, max_length=1000)
+
+
+class Question(BaseModel):
+    question: str = Field(min_length=3, max_length=500)
+
+
+@app.get("/")
+def index():
+    return FileResponse(HERE / "static" / "index.html")
+
+
+@app.get("/api/status")
+def status():
+    return {"planner": f"Local model: {llm.MODEL}" if llm.enabled() else agent.RULES}
+
+
+@app.get("/api/cases")
+def cases(db=Depends(get_db)):
+    return [as_dict(c) for c in db.scalars(select(Case).order_by(Case.id.desc()))]
+
+
+@app.post("/api/cases")
+def create_case(body: NewCase, db=Depends(get_db)):
+    case = Case(**body.model_dump())
+    db.add(case)
+    db.flush()
+    audit(db, case.id, case.officer, "case.created", title=case.title, authorisation=case.auth_ref)
+    db.commit()
+    return {"id": case.id}
+
+
+@app.post("/api/demo")
+def load_demo(db=Depends(get_db)):
+    data = synth.generate()
+    case = Case(title="Demo: linked ATM skimming incidents", officer="Demo Officer", auth_ref="SYNTHETIC-DEMO-ONLY",
+                synthetic=True)
+    db.add(case)
+    db.flush()
+    audit(db, case.id, case.officer, "case.created", title=case.title, authorisation=case.auth_ref)
+    db.add_all(Incident(case_id=case.id, **i) for i in data["incidents"])
+    for kind, raw in data["files"].items():
+        ingest(db, case, kind, f"synthetic_{kind}.csv", raw, "CellTrace synthetic generator", True, case.officer)
+    db.commit()
+    return {"id": case.id}
+
+
+@app.get("/api/cases/{case_id}")
+def overview(case=Depends(get_case), db=Depends(get_db)):
+    runs = db.scalars(select(Step).where(Step.case_id == case.id).order_by(Step.run.desc(), Step.seq)).all()
+    steps = []
+    for s in runs:
+        d = as_dict(s)
+        # Intermediate tables can be large; the page only needs these fields.
+        d["result"] = {k: v for k, v in (s.result or {}).items() if k in ("summary", "narrative", "author", "sources")}
+        steps.append(d)
+    leads = []
+    for x in agent.latest_leads(db, case.id):
+        dev = db.scalar(select(Device).where(Device.case_id == case.id, Device.token == x.device))
+        leads.append(as_dict(x) | {"imsi": dev.imsi, "imei": dev.imei, "iccid": dev.iccid})
+    return {"case": as_dict(case), "steps": steps, "leads": leads,
+            "incidents": [as_dict(i) for i in scoring.incidents(db, case.id)],
+            "evidence": [as_dict(e, "stored_as") for e in db.scalars(
+                select(Evidence).where(Evidence.case_id == case.id).order_by(Evidence.id))],
+            "devices": db.scalar(select(func.count(Device.id)).where(Device.case_id == case.id)),
+            "events": db.scalar(select(func.count(Event.id)).where(Event.case_id == case.id))}
+
+
+@app.post("/api/cases/{case_id}/incidents")
+def add_incident(body: NewIncident, case=Depends(get_case), db=Depends(get_db)):
+    if not 0 <= body.end - body.start <= 7 * 86400:
+        raise HTTPException(422, "The end must be after the start, and within 7 days")
+    db.add(Incident(case_id=case.id, **body.model_dump()))
+    audit(db, case.id, case.officer, "incident.added", **body.model_dump())
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/cases/{case_id}/evidence")
+def upload(kind: str = Form(), source: str = Form(min_length=3, max_length=200), synthetic: bool = Form(False),
+           file: UploadFile = File(), case=Depends(get_case), db=Depends(get_db)):
+    raw = file.file.read(MAX_UPLOAD + 1)
+    if len(raw) > MAX_UPLOAD:
+        raise HTTPException(413, "The file is larger than 100 MB")
+    ev = ingest(db, case, kind, Path(file.filename or "upload.csv").name, raw, source, synthetic, case.officer)
+    db.commit()
+    return {"id": ev.id, "rows": ev.rows, "skipped": ev.skipped, "sha256": ev.sha256}
+
+
+@app.post("/api/cases/{case_id}/verify")
+def verify(case=Depends(get_case), db=Depends(get_db)):
+    files, chain = verify_case(db, case.id), verify_audit(db)
+    ok = all(f["ok"] for f in files)
+    audit(db, case.id, case.officer, "integrity.checked" if ok else "integrity.failed",
+          files=[f["filename"] for f in files if not f["ok"]] if not ok else len(files))
+    db.commit()
+    return {"files": files, "audit": chain}
+
+
+@app.post("/api/evidence/{evidence_id}/simulate-tampering")
+def tamper(evidence_id: int, db=Depends(get_db)):
+    """Demo only. Flips one bit of a stored synthetic file; calling it again undoes the change."""
+    ev = db.get(Evidence, evidence_id)
+    if not ev or not ev.synthetic or not db.get(Case, ev.case_id).synthetic:
+        raise HTTPException(403, "Only available for the synthetic demo case")
+    path = STORE / ev.stored_as
+    raw = bytearray(path.read_bytes())
+    raw[len(raw) // 2] ^= 1
+    path.write_bytes(raw)
+    return {"ok": True}
+
+
+@app.post("/api/cases/{case_id}/investigate")
+def investigate(case=Depends(get_case), db=Depends(get_db)):
+    run = agent.propose_plan(db, case)
+    db.commit()
+    return {"run": run}
+
+
+@app.post("/api/cases/{case_id}/ask")
+def ask(body: Question, case=Depends(get_case), db=Depends(get_db)):
+    agent.propose_answer(db, case, body.question)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/steps/{step_id}/decide")
+def decide(step_id: int, body: Decision, db=Depends(get_db)):
+    step = db.get(Step, step_id)
+    if not step:
+        raise HTTPException(404, "Step not found")
+    agent.decide(db, step, body.approve)
+    db.commit()
+    return {"status": step.status}
+
+
+@app.post("/api/leads/{lead_id}/review")
+def review(lead_id: int, body: Review, db=Depends(get_db)):
+    lead = db.get(Lead, lead_id)
+    if not lead:
+        raise HTTPException(404, "Lead not found")
+    case = db.get(Case, lead.case_id)
+    lead.status, lead.note = body.status, body.note
+    audit(db, case.id, case.officer, f"lead.{body.status}", device=lead.device, run=lead.run, note=body.note)
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/cases/{case_id}/towers")
+def towers(case=Depends(get_case), db=Depends(get_db)):
+    sources = {e.id: e.source for e in db.scalars(select(Evidence).where(Evidence.case_id == case.id))}
+    sampled = set(db.scalars(select(Signal.tower_id).distinct()))
+    return [as_dict(t) | {"frequency": radio.resolve(t.radio, t.channel), "source": sources[t.evidence_id],
+                          "has_signal": t.id in sampled}
+            for t in db.scalars(select(Tower).where(Tower.case_id == case.id))]
+
+
+@app.get("/api/towers/{tower_id}/signals")
+def signals(tower_id: int, db=Depends(get_db)):
+    return [as_dict(s, "evidence_id", "tower_id") for s in db.scalars(
+        select(Signal).where(Signal.tower_id == tower_id).order_by(Signal.ts))]
+
+
+@app.get("/api/cases/{case_id}/history")
+def history(start: int | None = None, end: int | None = None, operator: str = "", radio_type: str = "",
+            cell_id: str = "", limit: int = Query(200, ge=1, le=1000), case=Depends(get_case), db=Depends(get_db)):
+    where = [Event.case_id == case.id]
+    if start is not None:
+        where.append(Event.ts >= start)
+    if end is not None:
+        where.append(Event.ts <= end)
+    if operator:
+        where.append(Tower.operator == operator)
+    if radio_type:
+        where.append(Tower.radio == radio_type.upper())
+    if cell_id:
+        where.append(Tower.cell_id == cell_id.strip())
+    joined = select(Event, Tower).join(Tower, Tower.id == Event.tower_id).where(*where)
+    total = db.scalar(select(func.count()).select_from(joined.subquery()))
+    rows = db.execute(joined.order_by(Event.ts).limit(limit)).all()
+    audit(db, case.id, case.officer, "history.queried", authorisation=case.auth_ref, matches=total, start=start,
+          end=end, operator=operator, radio=radio_type, cell_id=cell_id)
+    db.commit()
+    return {"total": total, "rows": [
+        {"time": ist(e.ts), "device": e.device, "event": e.kind, "cell_id": t.cell_id, "operator": t.operator,
+         "radio": t.radio, "ref": f"E{e.evidence_id}:row {e.row_no}"} for e, t in rows]}
+
+
+@app.get("/api/cases/{case_id}/audit")
+def audit_log(case=Depends(get_case), db=Depends(get_db)):
+    rows = db.scalars(select(Audit).where(Audit.case_id == case.id).order_by(Audit.id.desc()).limit(500))
+    return {"chain": verify_audit(db), "entries": [as_dict(a) | {"time": ist(a.ts)} for a in rows]}
+
+
+def _safe(value):
+    """Stop spreadsheet programs from treating a cell as a formula."""
+    text = str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+@app.get("/cases/{case_id}/report")
+def report(format: str = Query("html", pattern="^(html|json|csv)$"), case=Depends(get_case), db=Depends(get_db)):
+    leads = agent.latest_leads(db, case.id)
+    draft = db.scalar(select(Step).where(Step.case_id == case.id, Step.tool == "draft_report", Step.status == "done",
+                                         Step.run == (leads[0].run if leads else -1)))
+    files = verify_case(db, case.id)
+    entry = audit(db, case.id, case.officer, "report.exported", format=format)
+    db.commit()
+    evidence = {e.id: e for e in db.scalars(select(Evidence).where(Evidence.case_id == case.id))}
+    data = {"case": as_dict(case), "generated": now(), "synthetic": any(e.synthetic for e in evidence.values()),
+            "incidents": [as_dict(i) for i in scoring.incidents(db, case.id)],
+            "evidence": [f | {"source": evidence[f["id"]].source, "synthetic": evidence[f["id"]].synthetic,
+                              "uploaded": evidence[f["id"]].uploaded} for f in files],
+            "integrity_ok": all(f["ok"] for f in files), "audit_chain": verify_audit(db), "audit_head": entry.hash,
+            "narrative": draft.result if draft else None, "leads": [as_dict(x) for x in leads]}
+    if format == "json":
+        return JSONResponse(data, headers={"Content-Disposition": f"attachment; filename=celltrace-{case.id}.json"})
+    if format == "csv":
+        f = io.StringIO()
+        w = csv.writer(f)
+        w.writerow(["synthetic_data", "integrity_ok", "rank", "device", "score", "status", "officer_note",
+                    "reasons", "counter_evidence", "sources"])
+        for x in leads:
+            w.writerow(map(_safe, [data["synthetic"], data["integrity_ok"], x.rank, x.device, x.score, x.status,
+                                   x.note, " | ".join(x.reasons), " | ".join(x.counter),
+                                   " | ".join(s["ref"] for s in x.sources)]))
+        return Response(f.getvalue(), media_type="text/csv",
+                        headers={"Content-Disposition": f"attachment; filename=celltrace-{case.id}.csv"})
+    return HTMLResponse(pages.get_template("report.html").render(**data))

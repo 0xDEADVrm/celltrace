@@ -1,0 +1,259 @@
+"""Investigation agent: plan -> officer approval -> tool run -> logged result.
+
+A step can only run through decide(), one at a time and in order. Every tool is
+read-only with respect to evidence.
+"""
+import re
+
+from sqlalchemy import func, select
+
+from . import llm, scoring
+from .db import Case, Device, Event, Evidence, Lead, Step, Tower
+from .evidence import audit, ist, verify_case
+
+RULES = "Rule-based planner"
+PLAN = [  # tool, default args, rationale
+    ("find_incident_towers", {"radius_m": 300}, "Find towers whose estimated coverage reaches each incident."),
+    ("find_co_located", {"window_min": 30}, "Find devices recorded near two or more incidents in the time window."),
+    ("check_routine", {}, "Compare with other days, so residents and regular visitors are not treated as unusual."),
+    ("check_inactivity", {}, "Check whether any of these devices went quiet after the last incident."),
+    ("rank_leads", {"limit": 10}, "Score the devices with fixed rules, and list reasons for and against each."),
+    ("link_evidence", {}, "Attach the exact evidence file and row behind every lead."),
+    ("draft_report", {}, "Draft a report for the officer to review."),
+]
+LIMITS = {"radius_m": (0, 3000), "window_min": (5, 180), "limit": (3, 25)}
+REQUIRES = {"find_co_located": ["find_incident_towers"], "check_routine": ["find_co_located"],
+            "check_inactivity": ["find_co_located"], "rank_leads": ["find_co_located"],
+            "link_evidence": ["rank_leads"], "draft_report": ["rank_leads"]}
+QUESTIONS = {
+    "device_timeline": "Show where and when one device was recorded. Needs a device.",
+    "explain_lead": "Explain why a device was ranked, with counter-evidence. Needs a device.",
+    "list_leads": "List the current ranked leads.",
+    "incident_summary": "Count devices recorded near each incident.",
+    "evidence_status": "Check evidence file integrity.",
+}
+DEVICE = re.compile(r"DEV-[0-9A-F]{10}", re.I)
+
+
+class Refused(ValueError):
+    pass
+
+
+def _next_run(db, case_id):
+    return (db.scalar(select(func.max(Step.run)).where(Step.case_id == case_id)) or 0) + 1
+
+
+def _llm_plan():
+    schema = {"type": "object", "required": ["steps"], "properties": {"steps": {"type": "array", "items": {
+        "type": "object", "required": ["tool", "rationale"], "properties": {
+            "tool": {"enum": [p[0] for p in PLAN]}, "rationale": {"type": "string"},
+            "radius_m": {"type": "integer"}, "window_min": {"type": "integer"}, "limit": {"type": "integer"}}}}}}
+    tools = "\n".join(f"- {t} {a}: {r}" for t, a, r in PLAN)
+    out = llm.ask("You plan steps for a police officer who must approve each one. Use only these tools, "
+                  "in dependency order. Keep each rationale to one sentence.\n" + tools,
+                  "Plan an investigation of devices linked to several incidents in this case.", schema)
+    try:
+        steps, used = [], set()
+        for s in out["steps"]:
+            tool = s["tool"]
+            defaults = next(a for t, a, _ in PLAN if t == tool)
+            if tool in used or not set(REQUIRES.get(tool, [])) <= used:
+                return None
+            used.add(tool)
+            args = {k: min(max(int(s.get(k, v)), LIMITS[k][0]), LIMITS[k][1]) for k, v in defaults.items()}
+            steps.append((tool, args, str(s["rationale"])[:300]))
+        # The fairness check is not optional for the model; only the officer can reject it.
+        return steps if {"rank_leads", "check_routine", "link_evidence"} <= used else None
+    except (KeyError, TypeError, ValueError, StopIteration):
+        return None
+
+
+def propose_plan(db, case: Case):
+    if len(scoring.incidents(db, case.id)) < 2:
+        raise Refused("Add at least two incidents first")
+    if not db.scalar(select(Event.id).where(Event.case_id == case.id).limit(1)):
+        raise Refused("Import device records first")
+    plan = _llm_plan()
+    planner = f"Local model: {llm.MODEL}" if plan else RULES
+    run = _next_run(db, case.id)
+    for n, (tool, args, why) in enumerate(plan or PLAN, 1):
+        db.add(Step(case_id=case.id, run=run, seq=n, planner=planner, tool=tool, args=dict(args), rationale=why))
+    audit(db, case.id, "agent", "agent.plan_proposed", run=run, planner=planner,
+          tools=[p[0] for p in plan or PLAN])
+    return run
+
+
+def _route(question):
+    m = DEVICE.search(question)
+    out = llm.ask("Choose the one tool that answers the officer's question.\n" +
+                  "\n".join(f"- {k}: {v}" for k, v in QUESTIONS.items()), question[:500],
+                  {"type": "object", "required": ["tool"], "properties": {"tool": {"enum": list(QUESTIONS)}}})
+    if out and out.get("tool") in QUESTIONS:
+        return out["tool"], m, f"Local model: {llm.MODEL}"
+    q = question.lower()
+    if m:
+        tool = "explain_lead" if re.search(r"why|rank|score|reason|explain|suspicious", q) else "device_timeline"
+    elif re.search(r"tamper|integrity|hash|evidence|custody|altered", q):
+        tool = "evidence_status"
+    elif re.search(r"lead|rank|top|priorit|suspicious", q):
+        tool = "list_leads"
+    elif re.search(r"incident|how many|count|devices", q):
+        tool = "incident_summary"
+    else:
+        raise Refused("I can answer questions about a device (include its DEV- code), the leads, "
+                      "the incidents or evidence integrity")
+    return tool, m, RULES
+
+
+def propose_answer(db, case: Case, question):
+    tool, m, planner = _route(question)
+    args = {}
+    if tool in ("device_timeline", "explain_lead"):
+        if not m:
+            raise Refused("Include the device code, for example DEV-0123456789")
+        args["device"] = m.group().upper()
+    run = _next_run(db, case.id)
+    db.add(Step(case_id=case.id, run=run, seq=1, planner=planner, question=question[:500], tool=tool, args=args,
+                rationale=QUESTIONS[tool]))
+    audit(db, case.id, "agent", "agent.query_proposed", run=run, tool=tool, args=args, question=question[:500])
+
+
+def _done(db, step, tool):
+    s = db.scalar(select(Step).where(Step.case_id == step.case_id, Step.run == step.run, Step.tool == tool))
+    return s.result if s and s.status == "done" else None
+
+
+def latest_leads(db, case_id):
+    run = db.scalar(select(func.max(Lead.run)).where(Lead.case_id == case_id))
+    return db.scalars(select(Lead).where(Lead.case_id == case_id, Lead.run == run).order_by(Lead.rank)).all()
+
+
+def _sources(db, event_ids):
+    rows = db.execute(select(Event, Tower).join(Tower, Tower.id == Event.tower_id)
+                      .where(Event.id.in_(event_ids)).order_by(Event.ts)).all()
+    return [{"ref": f"E{e.evidence_id}:row {e.row_no}", "ts": e.ts, "time": ist(e.ts), "event": e.kind,
+             "cell_id": t.cell_id, "lat": t.lat, "lon": t.lon, "range_m": t.range_m} for e, t in rows]
+
+
+def _narrative(db, case, leads):
+    facts = [{"device": x.device, "score": x.score, "for": x.reasons, "against": x.counter} for x in leads[:3]]
+    out = llm.ask("Write a neutral 4-sentence summary for a police report using only the facts given. Never say a "
+                  "person is guilty or a suspect. Mention counter-evidence.", str(facts),
+                  {"type": "object", "required": ["summary"], "properties": {"summary": {"type": "string"}}})
+    text = out.get("summary") if out else None
+    if isinstance(text, str) and text.strip():
+        known = {x.device for x in leads}
+        numbers = set(re.findall(r"\d+(?:\.\d+)?", str(facts)))
+        body = DEVICE.sub("", text)
+        clean = not re.search(r"guilt|suspect|culprit|criminal|offender|perpetrator", text, re.I)
+        # Any device or number that is not in the facts means the text cannot be trusted.
+        if clean and {d.upper() for d in DEVICE.findall(text)} <= known \
+                and set(re.findall(r"\d+(?:\.\d+)?", body)) <= numbers:
+            return text.strip()[:2000], f"Local model: {llm.MODEL}"
+    if not leads:
+        return "No device was recorded near two or more incidents in the chosen window.", RULES
+    top = leads[0]
+    return (f"{len(leads)} device leads were ranked for review. The highest-priority lead is {top.device} with a "
+            f"triage score of {top.score:g} out of 100. {'. '.join(top.reasons)}. Points against: "
+            f"{'. '.join(top.counter)}. These leads need independent corroboration before any action."), RULES
+
+
+def _execute(db, case, step):
+    a, tool = step.args, step.tool
+    if tool == "find_incident_towers":
+        towers = scoring.incident_towers(db, case.id, a["radius_m"])
+        return {"towers": towers, "summary": f"{sum(map(len, towers.values()))} tower matches across "
+                                             f"{len(towers)} incidents"}
+    if tool in ("find_co_located", "check_routine", "check_inactivity", "rank_leads"):
+        towers = _done(db, step, "find_incident_towers")["towers"]
+        if tool == "find_co_located":
+            r = scoring.co_located(db, case.id, towers, a["window_min"])
+            seen = ", ".join(map(str, r["devices_per_incident"].values()))
+            return r | {"summary": f"Devices near each incident: {seen}. "
+                                   f"{len(r['candidates'])} were near two or more"}
+        found = _done(db, step, "find_co_located")["candidates"]
+        if tool == "check_routine":
+            window = db.scalar(select(Step.args).where(Step.case_id == case.id, Step.run == step.run,
+                                                       Step.tool == "find_co_located"))["window_min"]
+            base = scoring.baseline(db, case.id, towers, found, window)
+            usual = sum(any(b["other_days_present"] > .15 * b["days_compared"] for b in v.values())
+                        for v in base.values())
+            return {"baseline": base, "summary": f"{usual} of {len(found)} devices are regularly near "
+                                                 "at least one incident area"}
+        if tool == "check_inactivity":
+            quiet = scoring.silence(db, case.id, found)
+            return {"silence": quiet, "summary": f"{sum(q['silent'] for q in quiet.values())} of {len(found)} "
+                                                 "devices went quiet after the last incident"}
+        base, quiet = _done(db, step, "check_routine"), _done(db, step, "check_inactivity")
+        ranked = scoring.rank(db, case.id, found, base and base["baseline"], quiet and quiet["silence"], a["limit"])
+        for n, x in enumerate(ranked, 1):
+            db.add(Lead(case_id=case.id, run=step.run, rank=n, **x))
+        return {"summary": f"{len(ranked)} leads ranked for review"}
+    if tool == "link_evidence":
+        found, total = _done(db, step, "find_co_located")["candidates"], 0
+        for lead in db.scalars(select(Lead).where(Lead.case_id == case.id, Lead.run == step.run)):
+            lead.sources = _sources(db, [e for ids in found[lead.device].values() for e in ids])
+            total += len(lead.sources)
+        return {"summary": f"{total} source rows linked"}
+    if tool == "draft_report":
+        leads = db.scalars(select(Lead).where(Lead.case_id == case.id, Lead.run == step.run)
+                           .order_by(Lead.rank)).all()
+        text, author = _narrative(db, case, leads)
+        return {"narrative": text, "author": author, "summary": f"Draft ready ({author})"}
+
+    # ---- questions ----
+    if tool == "evidence_status":
+        files = db.scalar(select(func.count(Evidence.id)).where(Evidence.case_id == case.id))
+        return {"summary": f"All {files} evidence files match their original SHA-256 hashes"}
+    if tool == "incident_summary":
+        towers = scoring.incident_towers(db, case.id, 300)
+        counts = scoring.co_located(db, case.id, towers, 30)["devices_per_incident"]
+        return {"summary": ". ".join(f"{i.label}: {counts[str(i.id)]} devices" for i in
+                                     scoring.incidents(db, case.id)) + ". (300 m margin, 30 minutes either side)"}
+    leads = latest_leads(db, case.id)
+    if tool == "list_leads":
+        return {"summary": "; ".join(f"{x.rank}. {x.device} (score {x.score:g}, {x.status})" for x in leads[:5])
+                or "No leads yet. Run an investigation first"}
+    device = a["device"]
+    if not db.scalar(select(Device.id).where(Device.case_id == case.id, Device.token == device)):
+        return {"summary": f"{device} does not exist in this case"}
+    if tool == "explain_lead":
+        lead = next((x for x in leads if x.device == device), None)
+        if not lead:
+            return {"summary": f"{device} is not in the current leads"}
+        return {"summary": f"Score {lead.score:g}/100. For: {'; '.join(lead.reasons)}. Against: "
+                           f"{'; '.join(lead.counter)}", "sources": lead.sources}
+    ids = db.scalars(select(Event.id).where(Event.case_id == case.id, Event.device == device)
+                     .order_by(Event.ts.desc())).all()
+    return {"summary": f"{device} has {len(ids)} records. Showing the latest {min(len(ids), 200)}",
+            "sources": _sources(db, ids[:200])}
+
+
+def decide(db, step: Step, approve):
+    case = db.get(Case, step.case_id)
+    if step.status != "proposed":
+        raise Refused("This step has already been decided")
+    earlier = db.scalars(select(Step).where(Step.case_id == case.id, Step.run == step.run, Step.seq < step.seq)).all()
+    if any(s.status == "proposed" for s in earlier):
+        raise Refused("Decide the earlier steps first")
+    step.decided_by = case.officer
+    base = dict(run=step.run, step=step.seq, tool=step.tool, args=step.args, authorisation=case.auth_ref)
+    if not approve:
+        step.status = "rejected"
+        audit(db, case.id, case.officer, "step.rejected", **base)
+        return
+    lacking = [t for t in REQUIRES.get(step.tool, []) if _done(db, step, t) is None]
+    if lacking:
+        step.status, step.result = "skipped", {"summary": "Skipped: needs " + ", ".join(lacking)}
+        audit(db, case.id, "system", "step.skipped", **base, needs=lacking)
+        return
+    bad = [f["filename"] for f in verify_case(db, case.id) if not f["ok"]]
+    if bad:
+        audit(db, case.id, "system", "integrity.failed", files=bad, blocked_step=step.tool)
+        db.commit()
+        raise Refused("Blocked: evidence no longer matches its original hash: " + ", ".join(bad))
+    audit(db, case.id, case.officer, "step.approved", **base)
+    step.result = _execute(db, case, step)
+    step.status = "done"
+    audit(db, case.id, "agent", "step.completed", run=step.run, step=step.seq, tool=step.tool,
+          summary=step.result["summary"])

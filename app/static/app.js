@@ -1,0 +1,167 @@
+const $ = s => document.querySelector(s), panel = $('#panel');
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const num = n => Number(n).toLocaleString('en-IN');
+const when = ts => new Date(ts * 1000).toLocaleString('en-IN', {timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short'});
+let S = null, towers = [], tab = 'agent', selected = null, charts = [], busy = false;
+
+function toast(t) { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => e.classList.remove('on'), 4500); }
+async function api(url, body, method) {
+  const form = body instanceof FormData;
+  const r = await fetch(url, body === undefined ? {} : {method: method || 'POST', body: form ? body : JSON.stringify(body), headers: form ? {} : {'Content-Type': 'application/json'}});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw Error(typeof d.detail === 'string' ? d.detail : 'Check the values and try again');
+  return d;
+}
+async function act(fn, msg) {
+  if (busy) return;
+  busy = true; document.body.style.cursor = 'progress';
+  try { await fn(); if (msg) toast(msg); } catch (e) { toast(e.message); }
+  busy = false; document.body.style.cursor = '';
+}
+
+// ---- map ----
+const map = L.map('map', {preferCanvas: true}).setView([13.06, 80.23], 11);
+const layers = {towers: L.layerGroup().addTo(map), hits: L.layerGroup().addTo(map), incidents: L.layerGroup().addTo(map)};
+const tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'});
+map.attributionControl.setPrefix('Leaflet');
+L.control.scale({imperial: false, position: 'topright'}).addTo(map);
+$('#tiles').onchange = e => e.target.checked ? tiles.addTo(map) : tiles.remove();
+const freq = f => f.known ? `${esc(f.band)}, downlink ${f.downlink_mhz} MHz, uplink ${f.uplink_mhz} MHz (${f.duplex})` : `Band unknown: ${esc(f.note)}`;
+
+function drawMap(fit) {
+  Object.values(layers).forEach(l => l.clearLayers());
+  towers.forEach(t => L.circleMarker([t.lat, t.lon], {radius: 4, weight: 1, color: '#fff', fillColor: '#7b828a', fillOpacity: .9})
+    .bindPopup(`<b>${esc(t.cell_id)}</b><br>${esc(t.operator)}, ${esc(t.radio)}<br>${freq(t.frequency)}<br>Estimated range ${t.range_m} m<br>Source: ${esc(t.source)}`).addTo(layers.towers));
+  S.incidents.forEach(i => L.circleMarker([i.lat, i.lon], {radius: 9, weight: 2, color: '#fff', fillColor: '#b3261e', fillOpacity: 1})
+    .bindTooltip(esc(i.label.split(':')[0]), {permanent: true, direction: 'top', offset: [0, -8]}).bindPopup(`<b>${esc(i.label)}</b><br>${when(i.start)}`).addTo(layers.incidents));
+  const lead = S.leads.find(x => x.id === selected);
+  (lead?.sources || []).forEach(s => L.circle([s.lat, s.lon], {radius: s.range_m, weight: 2, color: '#257de0', fillOpacity: .12})
+    .bindPopup(`${esc(s.time)}<br>${esc(s.event)} on ${esc(s.cell_id)}<br>Source ${esc(s.ref)}`).addTo(layers.hits));
+  const pts = [...S.incidents, ...towers].map(p => [p.lat, p.lon]);
+  if (fit && pts.length) map.fitBounds(pts, {padding: [20, 20]});
+}
+
+// ---- panels ----
+const SHOW = {done: 'Done', proposed: 'Needs approval', rejected: 'Rejected', skipped: 'Skipped'};
+function stepCard(s, next) {
+  const args = Object.entries(s.args).map(([k, v]) => `${k.replace('_', ' ')}: ${v}`).join(', ');
+  return `<div class="card"><div class="row"><b class="grow">${s.question ? esc(s.question) : `${s.seq}. ${esc(s.tool.replaceAll('_', ' '))}`}</b><span class="tag">${SHOW[s.status]}</span></div>
+  <p>${esc(s.rationale)}${args ? ` <small>(${esc(args)})</small>` : ''}</p>
+  ${s.result.summary ? `<p><b>Result:</b> ${esc(s.result.summary)}</p>` : ''}${s.result.narrative ? `<p>${esc(s.result.narrative)}</p>` : ''}
+  ${s.question && s.result.sources ? sources(s.result.sources) : ''}
+  ${next ? `<div class="row"><button class="main" data-step="${s.id}" data-ok="1">Approve and run</button><button data-step="${s.id}">Reject</button></div>` : ''}</div>`;
+}
+const sources = list => `<details><summary>${list.length} source rows</summary><div class="scroll"><table><tr><th>Time<th>Event<th>Cell<th>Source</tr>${
+  list.map(s => `<tr><td>${esc(s.time)}<td>${esc(s.event)}<td>${esc(s.cell_id)}<td>${esc(s.ref)}</tr>`).join('')}</table></div></details>`;
+
+const VIEWS = {
+  agent() {
+    const runs = Object.groupBy ? Object.groupBy(S.steps, s => s.run) : S.steps.reduce((a, s) => ((a[s.run] ||= []).push(s), a), {});
+    const list = Object.values(runs).reverse();
+    panel.innerHTML = `<h2>${esc(S.case.title)}</h2><p class="dim">Officer: ${esc(S.case.officer)}. Authorisation: ${esc(S.case.auth_ref)}.<br>${num(S.devices)} devices, ${num(S.events)} records, ${S.incidents.length} incidents</p>
+    <div class="row"><button class="main" id="go">Propose investigation plan</button><button id="addinc">Add incident</button></div>
+    <h3>Ask about this case</h3><form id="ask"><div class="row"><input class="grow" name="q" required minlength="3" placeholder="Example: Why is DEV-… ranked?" aria-label="Question"><button>Ask</button></div></form>
+    ${list.map((r, i) => { const next = r.find(s => s.status === 'proposed'); return `<h3>${r[0].question ? 'Question' : `Investigation run ${r[0].run}`} <small>${esc(r[0].planner)}</small></h3>${i > 3 ? `<details><summary>Show</summary>` : ''}${r.map(s => stepCard(s, s === next)).join('')}${i > 3 ? '</details>' : ''}`; }).join('') || '<p class="dim">No steps yet. The agent proposes, and nothing runs until you approve it.</p>'}`;
+    $('#go').onclick = () => act(async () => { await api(`/api/cases/${S.case.id}/investigate`, {}); await refresh(); });
+    $('#addinc').onclick = incidentForm;
+    $('#ask').onsubmit = e => { e.preventDefault(); const q = e.target.q.value; act(async () => { await api(`/api/cases/${S.case.id}/ask`, {question: q}); await refresh(); }); };
+    panel.querySelectorAll('[data-step]').forEach(b => b.onclick = () => act(async () => { try { await api(`/api/steps/${b.dataset.step}/decide`, {approve: !!b.dataset.ok}); } finally { await refresh(); } }));
+  },
+  leads() {
+    const P = [['coincidence', 'Near several incidents', '#257de0'], ['unusual', 'Unusual for this device', '#f47230'], ['silence', 'Went inactive', '#00b894']];
+    panel.innerHTML = `<div class="row"><h2 class="grow">Device leads for review</h2><a href="/cases/${S.case.id}/report" target="_blank">Report</a><a href="/cases/${S.case.id}/report?format=json">JSON</a><a href="/cases/${S.case.id}/report?format=csv">CSV</a></div>
+    <p class="dim">The score sets review order. It is not a probability of involvement and does not identify who held the device.</p>
+    ${S.leads.length ? `<p><small>${P.map(p => `<i class="k" style="background:${p[2]}"></i>${p[1]}`).join(' ')}</small></p>` : '<p>No leads yet. Approve an investigation plan first.</p>'}
+    ${S.leads.map(x => `<div class="card ${x.id === selected ? 'sel' : ''}"><div class="row"><span class="score">${x.score}</span><div class="grow"><b>${x.rank}. ${esc(x.device)}</b><br><small>IMSI ${esc(x.imsi)}, IMEI ${esc(x.imei)}<br>ICCID ${esc(x.iccid)}</small></div><span class="tag">${esc(x.status)}</span><button data-map="${x.id}">Show on map</button></div>
+    <div class="bar">${P.map(p => `<i title="${p[1]}: ${x.parts[p[0]]}" style="width:${x.parts[p[0]]}%;background:${p[2]}"></i>`).join('')}</div><small>${P.map(p => `${p[1]} ${x.parts[p[0]]}`).join(', ')}</small>
+    <div class="two"><div><b>Reasons</b><ul>${x.reasons.map(r => `<li>${esc(r)}`).join('')}</ul></div><div><b>Points against</b><ul>${x.counter.map(r => `<li>${esc(r)}`).join('')}</ul></div></div>
+    ${sources(x.sources)}${x.note ? `<p>Officer note: ${esc(x.note)}</p>` : ''}<div class="row"><button data-rev="accepted" data-id="${x.id}">Accept for follow-up</button><button data-rev="rejected" data-id="${x.id}">Reject</button></div></div>`).join('')}`;
+    panel.querySelectorAll('[data-map]').forEach(b => b.onclick = () => { selected = +b.dataset.map; drawMap(); const y = panel.scrollTop; VIEWS.leads(); panel.scrollTop = y; });
+    panel.querySelectorAll('[data-rev]').forEach(b => b.onclick = () => dialog(b.dataset.rev === 'accepted' ? 'Accept lead for follow-up' : 'Reject lead',
+      '<label>Reason<textarea name="note" required minlength="3"></textarea></label>', f => api(`/api/leads/${b.dataset.id}/review`, {status: b.dataset.rev, note: f.get('note')})));
+  },
+  evidence() {
+    panel.innerHTML = `<div class="row"><h2 class="grow">Evidence</h2><button id="ver">Check integrity</button><button class="main" id="up">Add evidence</button></div><div id="vres"></div>
+    ${S.evidence.map(e => `<div class="card"><div class="row"><b class="grow">E${e.id}. ${esc(e.filename)}</b>${e.synthetic ? '<span class="tag">Synthetic</span>' : ''}<span data-v="${e.id}"></span></div>
+    <p>${esc(e.source)}. ${num(e.rows)} rows imported, ${num(e.skipped)} skipped. Collected ${when(e.uploaded)}.</p><code>SHA-256 ${esc(e.sha256)}</code>${S.case.synthetic ? `<p><button data-tam="${e.id}">Demo: alter or restore stored file</button></p>` : ''}</div>`).join('') || '<p>No evidence yet. Import towers first.</p>'}`;
+    $('#ver').onclick = () => act(async () => {
+      const r = await api(`/api/cases/${S.case.id}/verify`, {});
+      r.files.forEach(f => { const e = panel.querySelector(`[data-v="${f.id}"]`); e.textContent = f.ok ? '✓ Match' : '✕ Changed'; e.className = f.ok ? 'ok' : 'bad'; });
+      const ok = r.files.every(f => f.ok);
+      $('#vres').innerHTML = `<p class="${ok ? 'ok' : 'bad'}">${ok ? '✓ All files match their original hashes.' : '✕ At least one file has changed. The agent is blocked.'}</p>`;
+    });
+    $('#up').onclick = () => dialog('Add evidence', `<label>Type<select name="kind"><option value="towers">Towers (OpenCellID CSV)</option><option value="devices">Device records</option><option value="signals">Signal measurements</option></select></label>
+      <label>Source<input name="source" required minlength="3" placeholder="Who supplied the file"></label><label>CSV file<input type="file" name="file" accept=".csv" required></label><label class="check"><input type="checkbox" name="synthetic" value="true"> This is synthetic data</label>`,
+      f => api(`/api/cases/${S.case.id}/evidence`, f));
+    panel.querySelectorAll('[data-tam]').forEach(b => b.onclick = () => act(async () => { await api(`/api/evidence/${b.dataset.tam}/simulate-tampering`, {}); $('#vres').innerHTML = ''; panel.querySelectorAll('[data-v]').forEach(e => e.textContent = ''); }, 'Stored file changed by one bit. Run the integrity check'));
+  },
+  towers() {
+    const known = towers.filter(t => t.frequency.known), sampled = towers.filter(t => t.has_signal);
+    panel.innerHTML = `<h2>Towers</h2><p class="dim">${towers.length} towers. ${towers.length - known.length} have no usable channel number, so their band is unknown.</p>
+    <h3>Towers by downlink frequency</h3><div class="chart"><canvas id="spec"></canvas></div>
+    <h3>Signal trend</h3>${sampled.length ? `<select id="sig" aria-label="Tower">${sampled.map(t => `<option value="${t.id}">${esc(t.cell_id)} (${esc(t.operator)}, ${esc(t.radio)})</option>`).join('')}</select>
+    <p><small>Survey measurements, not call records.</small></p>${[['rsrp', 'RSRP (dBm)'], ['rsrq', 'RSRQ (dB)'], ['sinr', 'SINR (dB)']].map(m => `<small>${m[1]}</small><div class="chart"><canvas id="c-${m[0]}"></canvas></div>`).join('')}` : '<p>No signal measurements imported.</p>'}
+    <h3>All towers</h3><div class="scroll"><table><tr><th>Cell<th>Operator<th>Radio<th>Channel<th>Band and frequency</tr>${towers.map(t => `<tr><td>${esc(t.cell_id)}<td>${esc(t.operator)}<td>${esc(t.radio)}<td>${esc(t.channel ?? 'none')}<td>${freq(t.frequency)}</tr>`).join('')}</table></div>`;
+    const by = {}; known.forEach(t => { const f = t.frequency, k = `${f.band}\n${f.downlink_mhz}`; (by[k] ||= {f, n: 0}).n++; });
+    const bars = Object.values(by).sort((a, b) => a.f.downlink_mhz - b.f.downlink_mhz);
+    chart('spec', 'bar', bars.map(b => [b.f.band, `${b.f.downlink_mhz} MHz`]), bars.map(b => b.n), 'Towers');
+    if (sampled.length) { const load = async () => { const d = await api(`/api/towers/${$('#sig').value}/signals`); ['rsrp', 'rsrq', 'sinr'].forEach(k => { charts = charts.filter(c => c.canvas?.id !== `c-${k}` || c.destroy()); chart(`c-${k}`, 'line', d.map(x => when(x.ts)), d.map(x => x[k]), k.toUpperCase()); }); }; $('#sig').onchange = () => act(load); load().catch(e => toast(e.message)); }
+  },
+  history() {
+    const ops = [...new Set(towers.map(t => t.operator))].sort(), rad = [...new Set(towers.map(t => t.radio))].sort();
+    panel.innerHTML = `<h2>History</h2><p class="dim">Times are IST. Each search is logged with the authorisation reference.</p><form id="hf"><div class="two"><label>From<input type="datetime-local" name="start"></label><label>To<input type="datetime-local" name="end"></label>
+    <label>Operator<select name="operator"><option value="">All</option>${ops.map(o => `<option>${esc(o)}`).join('')}</select></label><label>Radio<select name="radio_type"><option value="">All</option>${rad.map(o => `<option>${esc(o)}`).join('')}</select></label></div><label>Cell ID<input name="cell_id" placeholder="mcc-net-area-cell"></label><button class="main">Search</button></form><div id="hres"></div>`;
+    $('#hf').onsubmit = e => { e.preventDefault(); const q = new URLSearchParams(); new FormData(e.target).forEach((v, k) => v && q.set(k, k === 'start' || k === 'end' ? Date.parse(v + ':00+05:30') / 1000 : v));
+      act(async () => { const r = await api(`/api/cases/${S.case.id}/history?${q}`); $('#hres').innerHTML = `<p>${num(r.total)} matches${r.total > r.rows.length ? `, showing the first ${r.rows.length}` : ''}</p><table><tr><th>Time<th>Device<th>Event<th>Cell<th>Source</tr>${r.rows.map(x => `<tr><td>${esc(x.time)}<td>${esc(x.device)}<td>${esc(x.event)}<td>${esc(x.cell_id)}<br><small>${esc(x.operator)}, ${esc(x.radio)}</small><td>${esc(x.ref)}</tr>`).join('')}</table>`; }); };
+  },
+  async audit() {
+    const id = S.case.id, r = await api(`/api/cases/${id}/audit`);
+    if (tab !== 'audit' || S.case.id !== id) return;
+    panel.innerHTML = `<h2>Audit log</h2><p class="${r.chain.ok ? 'ok' : 'bad'}">${r.chain.ok ? `✓ All ${r.chain.entries} linked entries are intact` : `✕ The log was altered at entry ${r.chain.broken_at}`}</p>
+    <table><tr><th>Time<th>Who<th>Action<th>Detail</tr>${r.entries.map(a => `<tr><td>${esc(a.time)}<td>${esc(a.actor)}<td>${esc(a.action)}<td><details><summary>Show</summary><code>${esc(JSON.stringify(a.detail))}<br>Hash ${esc(a.hash)}</code></details></tr>`).join('')}</table>`;
+  }
+};
+function chart(id, type, labels, data, label) {
+  const line = type === 'line';
+  charts.push(new Chart($('#' + id), {type, data: {labels, datasets: [{label, data, borderColor: '#257de0', backgroundColor: '#257de0', borderWidth: line ? 2 : 0, pointRadius: 0, pointHoverRadius: 5, borderRadius: 4, maxBarThickness: 36}]},
+    options: {maintainAspectRatio: false, animation: false, interaction: {mode: 'index', intersect: false}, plugins: {legend: {display: false}},
+      scales: {x: {grid: {display: false}, ticks: {maxTicksLimit: line ? 5 : 20, maxRotation: 0, color: '#5f6368'}}, y: {beginAtZero: !line, grid: {color: '#eceef1'}, ticks: {maxTicksLimit: 5, precision: line ? undefined : 0, color: '#5f6368'}}}}}));
+}
+function show(t) {
+  tab = t; charts.forEach(c => c.destroy()); charts = [];
+  document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-selected', b.dataset.t === t));
+  if (!S) { panel.innerHTML = '<h2>No case open</h2><p>Load the demo case to try CellTrace with synthetic data, or create a new case.</p>'; return; }
+  Promise.resolve(VIEWS[t]()).catch(e => toast(e.message));
+}
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => { show(b.dataset.t); panel.scrollTop = 0; });
+
+function dialog(title, fields, submit) {
+  const d = $('#dlg');
+  d.innerHTML = `<h2>${esc(title)}</h2><form>${fields}<div class="row"><button class="main">Save</button><button type="button" id="cancel">Cancel</button></div></form>`;
+  $('#cancel').onclick = () => d.close();
+  d.querySelector('form').onsubmit = e => { e.preventDefault(); const f = new FormData(e.target); act(async () => { const r = await submit(f); d.close(); await refresh(r?.open); }, 'Saved'); };
+  d.showModal();
+}
+const incidentForm = () => dialog('Add incident', `<label>Name<input name="label" required minlength="2"></label><div class="two"><label>Latitude<input name="lat" type="number" step="any" required></label><label>Longitude<input name="lon" type="number" step="any" required></label></div><label>Start (IST)<input name="start" type="datetime-local" required></label><label>End (IST)<input name="end" type="datetime-local" required></label>`,
+  f => { const t = k => Date.parse(f.get(k) + ':00+05:30') / 1000; return api(`/api/cases/${S.case.id}/incidents`, {label: f.get('label'), lat: +f.get('lat'), lon: +f.get('lon'), start: t('start'), end: t('end')}); });
+$('#new').onclick = () => dialog('New case', '<label>Title<input name="title" required minlength="3"></label><label>Officer<input name="officer" required minlength="2"></label><label>Authorisation reference<input name="auth_ref" required minlength="3"></label>',
+  async f => ({open: (await api('/api/cases', Object.fromEntries(f))).id}));
+$('#demo').onclick = () => { toast('Creating synthetic records…'); act(async () => refresh((await api('/api/demo', {})).id), 'Demo case ready'); };
+$('#case').onchange = e => act(() => refresh(+e.target.value));
+
+async function refresh(id) {
+  const list = await api('/api/cases'), sel = $('#case');
+  const want = id || S?.case.id || list[0]?.id, changed = want !== S?.case.id;
+  sel.innerHTML = list.map(c => `<option value="${c.id}">${c.id}. ${esc(c.title)}</option>`).join(''); sel.hidden = !list.length;
+  if (want) {
+    [S, towers] = await Promise.all([api(`/api/cases/${want}`), api(`/api/cases/${want}/towers`)]);
+    sel.value = want;
+    if (!S.leads.some(x => x.id === selected)) selected = S.leads[0]?.id ?? null;
+    const fake = S.evidence.some(e => e.synthetic);
+    $('#banner').hidden = !fake; $('#banner').textContent = 'Synthetic data. These are demonstration records, not real people or devices.';
+    drawMap(changed);
+  }
+  const y = panel.scrollTop; show(tab); panel.scrollTop = changed ? 0 : y;
+}
+api('/api/status').then(s => $('#planner').textContent = s.planner);
+act(() => refresh());
