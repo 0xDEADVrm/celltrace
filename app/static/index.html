@@ -11,7 +11,7 @@
   <strong>CellTrace</strong>
   <select id="case" aria-label="Case"></select>
   <button id="new">New case</button><button id="demo">Load demo case</button>
-  <span id="planner"></span>
+  <span id="planner"></span><span id="who"></span><button id="out">Sign out</button>
 </header>
 <div id="banner" hidden></div>
 <main>
@@ -28,6 +28,11 @@
     <div id="panel" role="tabpanel"></div>
   </section>
 </main>
+<div id="login" hidden><form class="card"><h1>CellTrace</h1>
+  <label>Username<input name="username" autocomplete="username" required></label>
+  <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+  <p id="lerr" class="bad" role="alert"></p><button class="main">Sign in</button>
+  <small>To create the demo accounts, run <code>python -m app.users demo</code></small></form></div>
 <dialog id="dlg"></dialog><div id="toast" role="status"></div>
 <script src="/static/vendor/leaflet.js"></script><script src="/static/vendor/chart.umd.js"></script>
 <script src="/static/app.js"></script>

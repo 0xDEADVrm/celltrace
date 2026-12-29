@@ -11,18 +11,30 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import agent, llm, radio, scoring, synth
-from .db import Audit, Case, Device, Event, Evidence, Exclusion, Incident, Lead, Session, Signal, Step, Tower, now
+from . import agent, auth, llm, radio, scoring, synth
+from .auth import current_user, get_db, officer, supervisor
+from .db import Audit, Case, Device, Event, Evidence, Exclusion, Incident, Lead, Signal, Step, Tower, User, now
 from .evidence import (STORE, BadEvidence, audit, check_integrity, incident_facts, ingest, ist, verify_audit)
 
 HERE = Path(__file__).parent
 MAX_UPLOAD = 100 * 1024 * 1024
-app = FastAPI(title="CellTrace")
-# There is no login yet, so only local host names are served.
+app = FastAPI(title="CellTrace", docs_url=None, redoc_url=None, openapi_url=None,
+              dependencies=[Depends(auth.same_origin)])
+# There is no HTTPS, so only local host names are served.
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 pages = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=True)
 pages.filters["ist"] = ist
+
+
+@app.middleware("http")
+async def headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if not request.url.path.startswith("/static"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.exception_handler(agent.Refused)
@@ -36,27 +48,40 @@ def conflict(_, e):
     return JSONResponse({"detail": "Another action was saved at the same moment. Try again"}, 409)
 
 
-def get_db():
-    with Session() as db:
-        yield db
-
-
-def get_case(case_id: int, db=Depends(get_db)):
+# Every route that touches a case goes through one of these. A case that the user
+# may not see gives the same 404 as one that does not exist.
+def visible(db, user: User, case_id):
     case = db.get(Case, case_id)
-    if not case:
-        raise HTTPException(404, "Case not found")
+    if not case or not (user.role == "supervisor" or case.owner_id == user.id):
+        raise HTTPException(404, "Not found")
     return case
+
+
+def get_case(case_id: int, user=Depends(current_user), db=Depends(get_db)):
+    return visible(db, user, case_id)
+
+
+def my_case(case_id: int, user=Depends(officer), db=Depends(get_db)):
+    return visible(db, user, case_id)
+
+
+def find(db, user, model, row_id):
+    """A row that belongs to a case, and that case."""
+    row = db.get(model, row_id)
+    if not row:
+        raise HTTPException(404, "Not found")
+    return row, visible(db, user, row.case_id)
 
 
 def as_dict(row, *skip):
     return {c.name: getattr(row, c.name) for c in row.__table__.columns if c.name not in skip}
 
 
-def save_incident(db, case, values):
+def save_incident(db, case, user, values):
     row = Incident(case_id=case.id, **values)
     db.add(row)
     db.flush()
-    audit(db, case.id, case.officer, "incident.added", **incident_facts(row))
+    audit(db, case.id, user.label, "incident.added", **incident_facts(row))
 
 
 def exclusions(db, case_id):
@@ -66,7 +91,6 @@ def exclusions(db, case_id):
 
 class NewCase(BaseModel):
     title: str = Field(min_length=3, max_length=200)
-    officer: str = Field(min_length=2, max_length=100)
     auth_ref: str = Field(min_length=3, max_length=100)
 
 
@@ -93,8 +117,18 @@ class NewExclusion(BaseModel):
     reason: str = Field(min_length=10, max_length=1000)
 
 
+class ExclusionDecision(BaseModel):
+    approve: bool
+    note: str = Field(min_length=10, max_length=1000)
+
+
 class Restore(BaseModel):
     reason: str = Field(min_length=10, max_length=1000)
+
+
+class Credentials(BaseModel):
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=200)
 
 
 class Question(BaseModel):
@@ -106,38 +140,64 @@ def index():
     return FileResponse(HERE / "static" / "index.html")
 
 
-@app.get("/api/status")
-def status():
-    return {"planner": f"Local model: {llm.MODEL}" if llm.enabled() else agent.RULES}
+@app.post("/api/login")
+def login(body: Credentials, request: Request, db=Depends(get_db)):
+    token = auth.sign_in(db, body.username, body.password)
+    if not token:
+        raise HTTPException(401, "Wrong username or password. After 5 failed attempts, an account is locked for 5 minutes")
+    response = JSONResponse({"ok": True})
+    response.set_cookie(auth.COOKIE, token, max_age=auth.LONGEST, httponly=True, samesite="strict",
+                        secure=request.url.scheme == "https")
+    return response
+
+
+@app.post("/api/logout")
+def logout(request: Request, db=Depends(get_db)):
+    auth.sign_out(db, request.cookies.get(auth.COOKIE, ""))
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(auth.COOKIE)
+    return response
+
+
+@app.get("/api/me")
+def me(user=Depends(current_user)):
+    return {"name": user.label, "role": user.role, "planner": f"Local model: {llm.MODEL}" if llm.enabled() else agent.RULES}
 
 
 @app.get("/api/cases")
-def cases(db=Depends(get_db)):
-    return [as_dict(c) for c in db.scalars(select(Case).order_by(Case.id.desc()))]
+def cases(user=Depends(current_user), db=Depends(get_db)):
+    waiting = dict(db.execute(select(Exclusion.case_id, func.count()).where(Exclusion.status == "pending")
+                              .group_by(Exclusion.case_id)).all())
+    rows = select(Case).order_by(Case.id.desc())
+    if user.role != "supervisor":
+        rows = rows.where(Case.owner_id == user.id)
+    return [as_dict(c) | {"waiting": waiting.get(c.id, 0)} for c in db.scalars(rows)]
+
+
+def open_case(db, user, **values):
+    case = Case(officer=user.label, owner_id=user.id, **values)
+    db.add(case)
+    db.flush()
+    audit(db, case.id, user.label, "case.created", title=case.title, authorisation=case.auth_ref, owner=user.id)
+    return case
 
 
 @app.post("/api/cases")
-def create_case(body: NewCase, db=Depends(get_db)):
-    case = Case(**body.model_dump())
-    db.add(case)
-    db.flush()
-    audit(db, case.id, case.officer, "case.created", title=case.title, authorisation=case.auth_ref)
+def create_case(body: NewCase, user=Depends(officer), db=Depends(get_db)):
+    case = open_case(db, user, **body.model_dump())
     db.commit()
     return {"id": case.id}
 
 
 @app.post("/api/demo")
-def load_demo(db=Depends(get_db)):
+def load_demo(user=Depends(officer), db=Depends(get_db)):
     data = synth.generate()
-    case = Case(title="Demo: linked ATM skimming incidents", officer="Demo Officer", auth_ref="SYNTHETIC-DEMO-ONLY",
-                synthetic=True)
-    db.add(case)
-    db.flush()
-    audit(db, case.id, case.officer, "case.created", title=case.title, authorisation=case.auth_ref)
+    case = open_case(db, user, title="Demo: linked ATM skimming incidents", auth_ref="SYNTHETIC-DEMO-ONLY",
+                     synthetic=True)
     for i in data["incidents"]:
-        save_incident(db, case, i)
+        save_incident(db, case, user, i)
     for kind, raw in data["files"].items():
-        ingest(db, case, kind, f"synthetic_{kind}.csv", raw, "CellTrace synthetic generator", True, case.officer)
+        ingest(db, case, kind, f"synthetic_{kind}.csv", raw, "CellTrace synthetic generator", True, user.label)
     db.commit()
     return {"id": case.id}
 
@@ -165,39 +225,40 @@ def overview(case=Depends(get_case), db=Depends(get_db)):
 
 
 @app.post("/api/cases/{case_id}/incidents")
-def add_incident(body: NewIncident, case=Depends(get_case), db=Depends(get_db)):
+def add_incident(body: NewIncident, case=Depends(my_case), user=Depends(officer), db=Depends(get_db)):
     if not 0 <= body.end - body.start <= 7 * 86400:
         raise HTTPException(422, "The end must be after the start, and within 7 days")
-    save_incident(db, case, body.model_dump())
+    save_incident(db, case, user, body.model_dump())
     db.commit()
     return {"ok": True}
 
 
 @app.post("/api/cases/{case_id}/evidence")
 def upload(kind: str = Form(), source: str = Form(min_length=3, max_length=200), synthetic: bool = Form(False),
-           file: UploadFile = File(), case=Depends(get_case), db=Depends(get_db)):
+           file: UploadFile = File(), case=Depends(my_case), user=Depends(officer), db=Depends(get_db)):
     raw = file.file.read(MAX_UPLOAD + 1)
     if len(raw) > MAX_UPLOAD:
         raise HTTPException(413, "The file is larger than 100 MB")
-    ev = ingest(db, case, kind, Path(file.filename or "upload.csv").name, raw, source, synthetic, case.officer)
+    ev = ingest(db, case, kind, Path(file.filename or "upload.csv").name, raw, source, synthetic, user.label)
     db.commit()
     return {"id": ev.id, "rows": ev.rows, "skipped": ev.skipped, "sha256": ev.sha256}
 
 
 @app.post("/api/cases/{case_id}/verify")
-def verify(case=Depends(get_case), db=Depends(get_db)):
+def verify(case=Depends(get_case), user=Depends(current_user), db=Depends(get_db)):
     result = check_integrity(db, case.id)
-    audit(db, case.id, case.officer, "integrity.checked" if result["ok"] else "integrity.failed",
+    audit(db, case.id, user.label, "integrity.checked" if result["ok"] else "integrity.failed",
           files=len(result["files"]), problems=result["problems"])
     db.commit()
     return result
 
 
 @app.post("/api/evidence/{evidence_id}/simulate-tampering")
-def tamper(evidence_id: int, target: str = Query("file", pattern="^(file|record)$"), db=Depends(get_db)):
+def tamper(evidence_id: int, target: str = Query("file", pattern="^(file|record)$"), user=Depends(officer),
+           db=Depends(get_db)):
     """Demo only. Changes a synthetic file by one bit, or one database record by one second. Repeat to undo."""
-    ev = db.get(Evidence, evidence_id)
-    if not ev or not ev.synthetic or not db.get(Case, ev.case_id).synthetic:
+    ev, case = find(db, user, Evidence, evidence_id)
+    if not ev.synthetic or not case.synthetic:
         raise HTTPException(403, "Only available for the synthetic demo case")
     if target == "record":
         row = db.scalar(select(Event).where(Event.evidence_id == ev.id).order_by(Event.id).limit(1))
@@ -214,56 +275,57 @@ def tamper(evidence_id: int, target: str = Query("file", pattern="^(file|record)
 
 
 @app.post("/api/cases/{case_id}/investigate")
-def investigate(case=Depends(get_case), db=Depends(get_db)):
-    run = agent.propose_plan(db, case)
+def investigate(case=Depends(my_case), user=Depends(officer), db=Depends(get_db)):
+    run = agent.propose_plan(db, case, user)
     db.commit()
     return {"run": run}
 
 
 @app.post("/api/cases/{case_id}/ask")
-def ask(body: Question, case=Depends(get_case), db=Depends(get_db)):
-    agent.propose_answer(db, case, body.question)
+def ask(body: Question, case=Depends(my_case), user=Depends(officer), db=Depends(get_db)):
+    agent.propose_answer(db, case, user, body.question)
     db.commit()
     return {"ok": True}
 
 
 @app.post("/api/steps/{step_id}/decide")
-def decide(step_id: int, body: Decision, db=Depends(get_db)):
-    step = db.get(Step, step_id)
-    if not step:
-        raise HTTPException(404, "Step not found")
-    agent.decide(db, step, body.approve)
+def decide(step_id: int, body: Decision, user=Depends(officer), db=Depends(get_db)):
+    step, _ = find(db, user, Step, step_id)
+    agent.decide(db, step, user, body.approve)
     db.commit()
     return {"status": step.status}
 
 
 @app.post("/api/leads/{lead_id}/review")
-def review(lead_id: int, body: Review, db=Depends(get_db)):
-    lead = db.get(Lead, lead_id)
-    if not lead:
-        raise HTTPException(404, "Lead not found")
-    case = db.get(Case, lead.case_id)
+def review(lead_id: int, body: Review, user=Depends(officer), db=Depends(get_db)):
+    lead, case = find(db, user, Lead, lead_id)
     if lead.device in agent.active_exclusions(db, case.id):
         raise agent.Refused("This device is excluded. Restore it before reviewing it")
     lead.status, lead.note = body.status, body.note
-    audit(db, case.id, case.officer, f"lead.{body.status}", device=lead.device, run=lead.run, note=body.note)
+    audit(db, case.id, user.label, f"lead.{body.status}", device=lead.device, run=lead.run, note=body.note)
     db.commit()
     return {"ok": True}
 
 
 @app.post("/api/cases/{case_id}/exclusions")
-def exclude(body: NewExclusion, case=Depends(get_case), db=Depends(get_db)):
-    agent.exclude(db, case, body.device, body.category, body.reason)
+def exclude(body: NewExclusion, case=Depends(my_case), user=Depends(officer), db=Depends(get_db)):
+    agent.request_exclusion(db, case, user, body.device, body.category, body.reason)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/exclusions/{exclusion_id}/decide")
+def decide_exclusion(exclusion_id: int, body: ExclusionDecision, user=Depends(supervisor), db=Depends(get_db)):
+    row, case = find(db, user, Exclusion, exclusion_id)
+    agent.decide_exclusion(db, case, user, row, body.approve, body.note)
     db.commit()
     return {"ok": True}
 
 
 @app.post("/api/exclusions/{exclusion_id}/restore")
-def restore(exclusion_id: int, body: Restore, db=Depends(get_db)):
-    row = db.get(Exclusion, exclusion_id)
-    if not row:
-        raise HTTPException(404, "Exclusion not found")
-    agent.restore(db, db.get(Case, row.case_id), row, body.reason)
+def restore(exclusion_id: int, body: Restore, user=Depends(officer), db=Depends(get_db)):
+    row, case = find(db, user, Exclusion, exclusion_id)
+    agent.restore(db, case, user, row, body.reason)
     db.commit()
     return {"ok": True}
 
@@ -278,14 +340,16 @@ def towers(case=Depends(get_case), db=Depends(get_db)):
 
 
 @app.get("/api/towers/{tower_id}/signals")
-def signals(tower_id: int, db=Depends(get_db)):
+def signals(tower_id: int, user=Depends(current_user), db=Depends(get_db)):
+    find(db, user, Tower, tower_id)
     return [as_dict(s, "evidence_id", "tower_id") for s in db.scalars(
         select(Signal).where(Signal.tower_id == tower_id).order_by(Signal.ts))]
 
 
 @app.get("/api/cases/{case_id}/history")
 def history(start: int | None = None, end: int | None = None, operator: str = "", radio_type: str = "",
-            cell_id: str = "", limit: int = Query(200, ge=1, le=1000), case=Depends(get_case), db=Depends(get_db)):
+            cell_id: str = "", limit: int = Query(200, ge=1, le=1000), case=Depends(get_case),
+            user=Depends(current_user), db=Depends(get_db)):
     where = [Event.case_id == case.id]
     if start is not None:
         where.append(Event.ts >= start)
@@ -300,7 +364,7 @@ def history(start: int | None = None, end: int | None = None, operator: str = ""
     joined = select(Event, Tower).join(Tower, Tower.id == Event.tower_id).where(*where)
     total = db.scalar(select(func.count()).select_from(joined.subquery()))
     rows = db.execute(joined.order_by(Event.ts).limit(limit)).all()
-    audit(db, case.id, case.officer, "history.queried", authorisation=case.auth_ref, matches=total, start=start,
+    audit(db, case.id, user.label, "history.queried", authorisation=case.auth_ref, matches=total, start=start,
           end=end, operator=operator, radio=radio_type, cell_id=cell_id)
     db.commit()
     return {"total": total, "rows": [
@@ -321,14 +385,15 @@ def _safe(value):
 
 
 @app.get("/cases/{case_id}/report")
-def report(format: str = Query("html", pattern="^(html|json|csv)$"), case=Depends(get_case), db=Depends(get_db)):
+def report(format: str = Query("html", pattern="^(html|json|csv)$"), case=Depends(get_case),
+           user=Depends(current_user), db=Depends(get_db)):
     leads = agent.latest_leads(db, case.id)
     draft = db.scalar(select(Step).where(Step.case_id == case.id, Step.tool == "draft_report", Step.status == "done",
                                          Step.run == (leads[0].run if leads else -1)))
     stale = agent.ranking_is_stale(db, case.id)
     check = check_integrity(db, case.id)
     files = check["files"]
-    entry = audit(db, case.id, case.officer, "report.exported", format=format)
+    entry = audit(db, case.id, user.label, "report.exported", format=format)
     db.commit()
     evidence = {e.id: e for e in db.scalars(select(Evidence).where(Evidence.case_id == case.id))}
     data = {"case": as_dict(case), "generated": now(), "synthetic": any(e.synthetic for e in evidence.values()),
@@ -350,9 +415,9 @@ def report(format: str = Query("html", pattern="^(html|json|csv)$"), case=Depend
                                    x.note, " | ".join(x.reasons), " | ".join(x.counter),
                                    " | ".join(s["ref"] for s in x.sources)]))
         for x in data["exclusions"]:
-            if x["restored"] is None:
+            if x["status"] == "active":
                 w.writerow(map(_safe, [data["synthetic"], data["integrity_ok"], "", x["device"], "", "excluded",
-                                       f"{x['category']}: {x['reason']}", "", "", ""]))
+                                       f"{x['category']}: {x['reason']} (approved by {x['decided_by']})", "", "", ""]))
         return Response(f.getvalue(), media_type="text/csv",
                         headers={"Content-Disposition": f"attachment; filename=celltrace-{case.id}.csv"})
     return HTMLResponse(pages.get_template("report.html").render(**data))

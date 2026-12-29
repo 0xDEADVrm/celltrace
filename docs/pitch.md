@@ -15,12 +15,12 @@ This assumes about 5 minutes. Check the organisers' time limit first.
 
 ## Live demo
 
-Before you go on: start the app, load the demo case, and keep the slides open as a backup.
+Before you go on: start the app and load the demo case as the officer. Sign in as the supervisor in a private window, because one browser window holds one login. Sign in shortly before your slot, since sessions end after an hour without use. Keep the slides open as a backup.
 
 1. Show the synthetic data banner and the map.
 2. Propose a plan. Read one step aloud, then approve all seven.
 3. Open **Leads**. Read one reason and one point against from the first lead.
-4. Exclude the second lead as a police device: "Matched to the duty roster".
+4. Ask to exclude the second lead as a police device: "Matched to the duty roster". Point out that it is still listed. Switch to the supervisor window, reload, and approve it.
 5. Open **Evidence**, alter one record and check integrity.
 6. Propose a new plan and try to approve step 1. CellTrace blocks it.
 7. Restore the record.
@@ -36,13 +36,16 @@ The agent plans steps, picks tools, runs them after approval, links evidence, dr
 An officer must be able to explain and repeat a score. Fixed rules give the same result each time.
 
 **Could this accuse an innocent person?**
-A score is only a review order. Each lead shows points against, and a phone does not prove who held it. In our tests, a responder reached the shortlist in every case until an officer excluded that device.
+A score is only a review order. Each lead shows points against, and a phone does not prove who held it. In our tests, a responder reached the shortlist in every case until that device was excluded.
 
 **How accurate is it on real data?**
 We do not know. We tested only on data we generated. In our harder cases, an offender who kept using the phone was in the top five in all 30, but ranked first in only 9. The next step is authorised, anonymised records from closed cases.
 
 **What stops an officer from hiding a suspect's phone with an exclusion?**
-The reason, name and time are logged and appear in every report. One officer can still do it alone, so real use needs a second approval.
+An officer can only ask. The phone stays on the list until a supervisor approves, and nobody can approve their own request. Both names and reasons appear in every report. If the two work together, the log still shows it, but the software cannot prevent it.
+
+**Who can see a case?**
+Its officer and supervisors. Another officer gets "not found". There is no HTTPS or link to police sign-in systems yet, so it runs on one machine only.
 
 **Would the report be accepted in court?**
 We do not claim that. It gives hashes, sources and an audit log to support the process. Legal certification and admissibility need expert review.

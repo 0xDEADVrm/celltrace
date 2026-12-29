@@ -1,14 +1,15 @@
 import json
 
 import pytest
-from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from app import agent, llm, radio, synth
 from app.db import DATA, Session, engine
 from app.main import app
+from tests.helpers import signed_in
 
-client = TestClient(app)
+client = signed_in("demo.officer", "officer")
+boss = signed_in("demo.boss", "supervisor")
 _generate = synth.generate
 
 
@@ -29,6 +30,15 @@ def steps(case):
 
 def decide(step, approve=True):
     return client.post(f"/api/steps/{step['id']}/decide", json={"approve": approve})
+
+
+def exclude(case, device, category="police", reason="Matched to the duty roster"):
+    """Request by the officer, approval by the supervisor."""
+    r = client.post(f"/api/cases/{case}/exclusions", json={"device": device, "category": category, "reason": reason})
+    if r.status_code != 200:
+        return r
+    x = view(case)["exclusions"][0]["id"]
+    return boss.post(f"/api/exclusions/{x}/decide", json={"approve": True, "note": "Checked the roster"})
 
 
 def investigate(case, reject=()):
@@ -140,7 +150,7 @@ def test_history_filters_and_logs_authorisation(demo):
 
 
 def test_upload_validation():
-    case = client.post("/api/cases", json={"title": "Real case", "officer": "Insp A", "auth_ref": "REF-1"}).json()["id"]
+    case = client.post("/api/cases", json={"title": "Real case", "auth_ref": "REF-1"}).json()["id"]
 
     def up(kind, body):
         return client.post(f"/api/cases/{case}/evidence", data={"kind": kind, "source": "test file"},
@@ -185,7 +195,7 @@ def test_exclusion_is_logged_visible_and_reversible(demo):
     body = {"device": dev, "category": "police", "reason": "Matched to the duty roster"}
     assert client.post(url, json=body | {"reason": "ok"}).status_code == 422
     assert client.post(url, json=body | {"device": "DEV-0000000000"}).status_code == 409
-    assert client.post(url, json=body).status_code == 200
+    assert exclude(demo, dev).status_code == 200
     assert client.post(url, json=body).status_code == 409
     v = view(demo)
     assert dev not in [x["device"] for x in v["leads"]] and v["ranking_stale"]
@@ -202,7 +212,7 @@ def test_exclusion_is_logged_visible_and_reversible(demo):
     assert dev in next(s for s in steps(demo) if s["tool"] == "rank_leads")["result"]["summary"]
     client.post(f"/api/cases/{demo}/ask", json={"question": f"Why is {dev} ranked?"})
     decide(steps(demo)[0])
-    assert "was excluded by Demo Officer" in steps(demo)[0]["result"]["summary"]
+    assert "approved by Test (demo.boss)" in steps(demo)[0]["result"]["summary"]
 
     x = v["exclusions"][0]["id"]
     assert client.post(f"/api/exclusions/{x}/restore", json={"reason": "Roster entry was wrong"}).status_code == 200
@@ -211,7 +221,7 @@ def test_exclusion_is_logged_visible_and_reversible(demo):
     investigate(demo)
     assert dev in [x["device"] for x in view(demo)["leads"]]
     log = client.get(f"/api/cases/{demo}/audit").json()
-    assert log["chain"]["ok"] and {"device.excluded", "device.restored"} <= {e["action"] for e in log["entries"]}
+    assert log["chain"]["ok"] and {"exclusion.requested", "exclusion.approved", "device.restored"} <= {e["action"] for e in log["entries"]}
 
 
 def test_exclusion_between_ranking_and_draft_blocks_the_draft(demo):
@@ -220,7 +230,7 @@ def test_exclusion_between_ranking_and_draft_blocks_the_draft(demo):
     for x in s[:-1]:
         decide(x)
     dev = view(demo)["leads"][0]["device"]
-    client.post(f"/api/cases/{demo}/exclusions", json={"device": dev, "category": "medical", "reason": "Ambulance crew phone"})
+    assert exclude(demo, dev, "medical").status_code == 200
     assert decide(s[-1]).status_code == 409
     assert decide(s[-1], approve=False).status_code == 200
 
@@ -233,8 +243,8 @@ def test_exclusion_between_ranking_and_draft_blocks_the_draft(demo):
     ("update towers set lat = lat + 0.01 where id = (select max(id) from towers where case_id = :c)", "imported records"),
     ("update devices set imsi = 'x' where id = (select max(id) from devices where case_id = :c)", "identifiers"),
     ("update incidents set start = start - 3600 where case_id = :c", "incidents"),
-    ("insert into exclusions (case_id, device, category, reason, created, created_by, restore_reason) select case_id, "
-     "device, 'police', 'forged', 1, 'x', '' from leads where case_id = :c limit 1", "exclusions"),
+    ("insert into exclusions (case_id, device, category, reason, created, created_by, restore_reason, status) select "
+     "case_id, device, 'police', 'forged', 1, 'x', '', 'active' from leads where case_id = :c limit 1", "exclusions"),
     ("update leads set score = 1 where case_id = :c", "leads"),
     ("update leads set status = 'rejected' where case_id = :c", "leads"),
     ("update steps set result = '{\"summary\": \"x\"}' where case_id = :c and seq = 2", "agent results"),
@@ -271,10 +281,13 @@ def test_normal_use_keeps_integrity(demo):
     investigate(demo)
     lead = view(demo)["leads"]
     client.post(f"/api/leads/{lead[0]['id']}/review", json={"status": "accepted", "note": "follow up"})
-    client.post(f"/api/cases/{demo}/exclusions", json={"device": lead[-1]["device"], "category": "fire",
-                                                       "reason": "Fire crew phone"})
+    assert exclude(demo, lead[-1]["device"], "fire").status_code == 200
     client.post(f"/api/cases/{demo}/incidents", json={"label": "Extra", "lat": 13, "lon": 80, "start": 1, "end": 2})
     client.post(f"/api/exclusions/{view(demo)['exclusions'][0]['id']}/restore", json={"reason": "Wrong crew phone"})
+    client.post(f"/api/cases/{demo}/exclusions", json={"device": lead[-1]["device"], "category": "fire",
+                                                       "reason": "Fire crew phone"})
+    boss.post(f"/api/exclusions/{view(demo)['exclusions'][0]['id']}/decide",
+              json={"approve": False, "note": "Not on the crew list"})
     r = client.post(f"/api/cases/{demo}/verify").json()
     assert r["ok"], r["problems"]
 
@@ -288,7 +301,7 @@ def test_demo_record_change_can_be_undone(demo):
 
 def small_case(devices, towers=("3,80.200,13.000", "4,80.300,13.100")):
     """Two incidents, one tower at each, and the given device rows."""
-    case = client.post("/api/cases", json={"title": "Linking", "officer": "Insp A", "auth_ref": "REF-2"}).json()["id"]
+    case = client.post("/api/cases", json={"title": "Linking", "auth_ref": "REF-2"}).json()["id"]
     head = "radio,mcc,net,area,cell,lon,lat,range\n"
     files = {"towers": head + "".join(f"LTE,1,1,2,{t},500\n" for t in towers),
              "devices": "imsi,imei,iccid,timestamp,cell_id,event\n" + "\n".join(devices) + "\n"}
@@ -326,6 +339,8 @@ def test_linking_after_a_swap(rows, found):
         r = client.post(f"/api/cases/{case}/exclusions", json=body | {"device": codes[1]})
         assert r.status_code == 409 and codes[0] in r.json()["detail"]
         assert client.post(f"/api/cases/{case}/exclusions", json=body | {"device": codes[0]}).status_code == 200
+        x = view(case)["exclusions"][0]["id"]
+        assert boss.post(f"/api/exclusions/{x}/decide", json={"approve": True, "note": "Checked the roster"}).is_success
         assert not view(case)["leads"] and client.post(f"/api/cases/{case}/verify").json()["ok"]
 
 

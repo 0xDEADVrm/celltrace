@@ -2,13 +2,15 @@ const $ = s => document.querySelector(s), panel = $('#panel');
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const num = n => Number(n).toLocaleString('en-IN');
 const when = ts => new Date(ts * 1000).toLocaleString('en-IN', {timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short'});
-let S = null, towers = [], tab = 'agent', selected = null, charts = [], busy = false;
+let S = null, towers = [], tab = 'agent', selected = null, charts = [], busy = false, me = null;
+const officer = () => me?.role === 'officer';
 
 function toast(t) { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => e.classList.remove('on'), 4500); }
 async function api(url, body, method) {
   const form = body instanceof FormData;
   const r = await fetch(url, body === undefined ? {} : {method: method || 'POST', body: form ? body : JSON.stringify(body), headers: form ? {} : {'Content-Type': 'application/json'}});
   const d = await r.json().catch(() => ({}));
+  if (r.status === 401) { $('#login').hidden = false; $('#login input').focus(); }
   if (!r.ok) throw Error(typeof d.detail === 'string' ? d.detail : 'Check the values and try again');
   return d;
 }
@@ -43,6 +45,7 @@ function drawMap(fit) {
 
 // ---- panels ----
 const KIND = {police: 'Police', medical: 'Ambulance or medical', fire: 'Fire service', bank: 'Bank or ATM staff', other: 'Other'};
+const EXCL = {pending: 'Waiting for supervisor', active: 'Excluded', declined: 'Declined', restored: 'Restored'};
 const SHOW = {done: 'Done', proposed: 'Needs approval', rejected: 'Rejected', skipped: 'Skipped'};
 function stepCard(s, next) {
   const args = Object.entries(s.args).map(([k, v]) => `${k.replace('_', ' ')}: ${v}`).join(', ');
@@ -50,7 +53,7 @@ function stepCard(s, next) {
   <p>${esc(s.rationale)}${args ? ` <small>(${esc(args)})</small>` : ''}</p>
   ${s.result.summary ? `<p><b>Result:</b> ${esc(s.result.summary)}</p>` : ''}${s.result.narrative ? `<p>${esc(s.result.narrative)}</p>` : ''}
   ${s.question && s.result.sources ? sources(s.result.sources) : ''}
-  ${next ? `<div class="row"><button class="main" data-step="${s.id}" data-ok="1">Approve and run</button><button data-step="${s.id}">Reject</button></div>` : ''}</div>`;
+  ${next && officer() ? `<div class="row"><button class="main" data-step="${s.id}" data-ok="1">Approve and run</button><button data-step="${s.id}">Reject</button></div>` : ''}</div>`;
 }
 const sources = list => `<details><summary>${list.length} source rows</summary><div class="scroll"><table><tr><th>Time<th>Event<th>Cell<th>Source</tr>${
   list.map(s => `<tr><td>${esc(s.time)}<td>${esc(s.event)}<td>${esc(s.cell_id)}<td>${esc(s.ref)}</tr>`).join('')}</table></div></details>`;
@@ -60,33 +63,39 @@ const VIEWS = {
     const runs = Object.groupBy ? Object.groupBy(S.steps, s => s.run) : S.steps.reduce((a, s) => ((a[s.run] ||= []).push(s), a), {});
     const list = Object.values(runs).reverse();
     panel.innerHTML = `<h2>${esc(S.case.title)}</h2><p class="dim">Officer: ${esc(S.case.officer)}. Authorisation: ${esc(S.case.auth_ref)}.<br>${num(S.devices)} devices, ${num(S.events)} records, ${S.incidents.length} incidents</p>
-    <div class="row"><button class="main" id="go">Propose investigation plan</button><button id="addinc">Add incident</button></div>
-    <h3>Ask about this case</h3><form id="ask"><div class="row"><input class="grow" name="q" required minlength="3" placeholder="Example: Why is DEV-… ranked?" aria-label="Question"><button>Ask</button></div></form>
-    ${list.map((r, i) => { const next = r.find(s => s.status === 'proposed'); return `<h3>${r[0].question ? 'Question' : `Investigation run ${r[0].run}`} <small>${esc(r[0].planner)}</small></h3>${i > 3 ? `<details><summary>Show</summary>` : ''}${r.map(s => stepCard(s, s === next)).join('')}${i > 3 ? '</details>' : ''}`; }).join('') || '<p class="dim">No steps yet. The agent proposes, and nothing runs until you approve it.</p>'}`;
+    ${officer() ? `<div class="row"><button class="main" id="go">Propose investigation plan</button><button id="addinc">Add incident</button></div>
+    <h3>Ask about this case</h3><form id="ask"><div class="row"><input class="grow" name="q" required minlength="3" placeholder="Example: Why is DEV-… ranked?" aria-label="Question"><button>Ask</button></div></form>` : '<p class="dim">You can view this case. Only its officer can run the investigation.</p>'}
+    ${list.map((r, i) => { const next = r.find(s => s.status === 'proposed'); return `<h3>${r[0].question ? 'Question' : `Investigation run ${r[0].run}`} <small>${esc(r[0].planner)}</small></h3>${i > 3 ? `<details><summary>Show</summary>` : ''}${r.map(s => stepCard(s, s === next)).join('')}${i > 3 ? '</details>' : ''}`; }).join('') || '<p class="dim">No steps yet. The agent proposes, and nothing runs until the officer approves it.</p>'}`;
+    if (!officer()) return;
     $('#go').onclick = () => act(async () => { await api(`/api/cases/${S.case.id}/investigate`, {}); await refresh(); });
     $('#addinc').onclick = incidentForm;
     $('#ask').onsubmit = e => { e.preventDefault(); const q = e.target.q.value; act(async () => { await api(`/api/cases/${S.case.id}/ask`, {question: q}); await refresh(); }); };
     panel.querySelectorAll('[data-step]').forEach(b => b.onclick = () => act(async () => { try { await api(`/api/steps/${b.dataset.step}/decide`, {approve: !!b.dataset.ok}); } finally { await refresh(); } }));
   },
   leads() {
+    const pending = d => S.exclusions.some(e => e.device === d && e.status === 'pending');
     const P = [['coincidence', 'Near several incidents', '#257de0'], ['unusual', 'Unusual for this device', '#f47230'], ['silence', 'Went inactive', '#00b894']];
     panel.innerHTML = `<div class="row"><h2 class="grow">Shortlist for review</h2><a href="/cases/${S.case.id}/report" target="_blank">Report</a><a href="/cases/${S.case.id}/report?format=json">JSON</a><a href="/cases/${S.case.id}/report?format=csv">CSV</a></div>
     <p class="dim">The person responsible may not be on this list. The score only sets review order. It is not a probability, and it does not identify who held the device.</p>
     ${S.ranking_stale ? '<p class="note"><b>Exclusions changed after this ranking.</b> Propose a new plan to update the leads and report summary.</p>' : ''}
     ${S.leads.length ? `<p><small>${P.map(p => `<i class="k" style="background:${p[2]}"></i>${p[1]}`).join(' ')}</small></p>` : '<p>No leads yet. Approve an investigation plan first.</p>'}
-    ${S.leads.map(x => `<div class="card ${x.id === selected ? 'sel' : ''}"><div class="row"><span class="score">${x.score}</span><div class="grow"><b>${x.rank}. ${esc(x.device)}</b><br><small>IMSI ${esc(x.imsi)}, IMEI ${esc(x.imei)}<br>ICCID ${esc(x.iccid)}</small></div><span class="tag">${esc(x.status)}</span><button data-map="${x.id}">Show on map</button></div>
+    ${S.leads.map(x => `<div class="card ${x.id === selected ? 'sel' : ''}"><div class="row"><span class="score">${x.score}</span><div class="grow"><b>${x.rank}. ${esc(x.device)}</b><br><small>IMSI ${esc(x.imsi)}, IMEI ${esc(x.imei)}<br>ICCID ${esc(x.iccid)}</small></div><span class="tag">${esc(x.status)}</span>${pending(x.device) ? '<span class="tag">exclusion requested</span>' : ''}<button data-map="${x.id}">Show on map</button></div>
     <div class="bar">${P.map(p => `<i title="${p[1]}: ${x.parts[p[0]]}" style="width:${x.parts[p[0]]}%;background:${p[2]}"></i>`).join('')}</div><small>${P.map(p => `${p[1]} ${x.parts[p[0]]}`).join(', ')}</small>
     <div class="two"><div><b>Reasons</b><ul>${x.reasons.map(r => `<li>${esc(r)}`).join('')}</ul></div><div><b>Points against</b><ul>${x.counter.map(r => `<li>${esc(r)}`).join('')}</ul></div></div>
-    ${sources(x.sources)}${x.note ? `<p>Officer note: ${esc(x.note)}</p>` : ''}<div class="row"><button data-rev="accepted" data-id="${x.id}">Accept for follow-up</button><button data-rev="rejected" data-id="${x.id}">Reject</button><button data-exc="${esc(x.device)}">Exclude known device</button></div></div>`).join('')}
-    <div class="row"><h3 class="grow">Excluded devices</h3><button data-exc="">Exclude by device code</button></div>
-    <p class="dim">For devices with a verified reason to be there, such as responders. Exclusions are logged and always appear in the report.</p>
-    ${S.exclusions.map(x => `<div class="card"><div class="row"><b class="grow">${esc(x.device)}</b><span class="tag">${x.restored ? 'Restored' : 'Excluded'}</span></div>
-    <p>${KIND[x.category]}: ${esc(x.reason)}<br><small>${esc(x.created_by)}, ${when(x.created)}</small></p>${x.restored ? `<p>Restored ${when(x.restored)}: ${esc(x.restore_reason)}</p>` : `<button data-res="${x.id}">Restore</button>`}</div>`).join('') || '<p>None.</p>'}`;
-    panel.querySelectorAll('[data-exc]').forEach(b => b.onclick = () => dialog('Exclude device',
+    ${sources(x.sources)}${x.note ? `<p>Officer note: ${esc(x.note)}</p>` : ''}${officer() ? `<div class="row"><button data-rev="accepted" data-id="${x.id}">Accept for follow-up</button><button data-rev="rejected" data-id="${x.id}">Reject</button>${pending(x.device) ? '' : `<button data-exc="${esc(x.device)}">Exclude known device</button>`}</div>` : ''}</div>`).join('')}
+    <div class="row"><h3 class="grow">Exclusions</h3>${officer() ? '<button data-exc="">Exclude by device code</button>' : ''}</div>
+    <p class="dim">For devices with a verified reason to be there, such as responders. A device stays on the list until a supervisor approves the request. Every request is logged and appears in the report.</p>
+    ${S.exclusions.map(x => `<div class="card"><div class="row"><b class="grow">${esc(x.device)}</b><span class="tag">${EXCL[x.status]}</span></div>
+    <p>${KIND[x.category]}: ${esc(x.reason)}<br><small>Requested by ${esc(x.created_by)}, ${when(x.created)}</small></p>
+    ${x.decided ? `<p>${x.status === 'declined' ? 'Declined' : 'Approved'}: ${esc(x.decision_note)}<br><small>${esc(x.decided_by)}, ${when(x.decided)}</small></p>` : ''}${x.restored ? `<p>Restored: ${esc(x.restore_reason)}<br><small>${esc(x.restored_by)}, ${when(x.restored)}</small></p>` : ''}
+    ${x.status === 'active' && officer() ? `<button data-res="${x.id}">Restore</button>` : ''}${x.status === 'pending' && !officer() ? `<div class="row"><button class="main" data-dec="${x.id}" data-ok="1">Approve exclusion</button><button data-dec="${x.id}">Decline</button></div>` : ''}</div>`).join('') || '<p>None.</p>'}`;
+    panel.querySelectorAll('[data-exc]').forEach(b => b.onclick = () => dialog('Request exclusion',
       `<label>Device code<input name="device" required pattern="\\s*[Dd][Ee][Vv]-[0-9A-Fa-f]{10}\\s*" value="${b.dataset.exc}" ${b.dataset.exc ? 'readonly' : ''} placeholder="DEV-0123456789"></label>
       <label>Type<select name="category">${Object.entries(KIND).map(k => `<option value="${k[0]}">${k[1]}</option>`).join('')}</select></label>
       <label>How was this verified?<textarea name="reason" required minlength="10" placeholder="Example: matched to the duty roster for that night"></textarea></label>`,
       f => api(`/api/cases/${S.case.id}/exclusions`, Object.fromEntries(f))));
+    panel.querySelectorAll('[data-dec]').forEach(b => b.onclick = () => dialog(b.dataset.ok ? 'Approve exclusion' : 'Decline request', `<label>${b.dataset.ok ? 'What did you check?' : 'Reason'}<textarea name="note" required minlength="10"></textarea></label>`,
+      f => api(`/api/exclusions/${b.dataset.dec}/decide`, {approve: !!b.dataset.ok, note: f.get('note')})));
     panel.querySelectorAll('[data-res]').forEach(b => b.onclick = () => dialog('Restore device', '<label>Reason<textarea name="reason" required minlength="10"></textarea></label>',
       f => api(`/api/exclusions/${b.dataset.res}/restore`, {reason: f.get('reason')})));
     panel.querySelectorAll('[data-map]').forEach(b => b.onclick = () => { selected = +b.dataset.map; drawMap(); const y = panel.scrollTop; VIEWS.leads(); panel.scrollTop = y; });
@@ -94,16 +103,16 @@ const VIEWS = {
       '<label>Reason<textarea name="note" required minlength="3"></textarea></label>', f => api(`/api/leads/${b.dataset.id}/review`, {status: b.dataset.rev, note: f.get('note')})));
   },
   evidence() {
-    panel.innerHTML = `<div class="row"><h2 class="grow">Evidence</h2><button id="ver">Check integrity</button><button class="main" id="up">Add evidence</button></div><div id="vres"></div>
+    panel.innerHTML = `<div class="row"><h2 class="grow">Evidence</h2><button id="ver">Check integrity</button>${officer() ? '<button class="main" id="up">Add evidence</button>' : ''}</div><div id="vres"></div>
     ${S.evidence.map(e => `<div class="card"><div class="row"><b class="grow">E${e.id}. ${esc(e.filename)}</b>${e.synthetic ? '<span class="tag">Synthetic</span>' : ''}<span data-v="${e.id}"></span></div>
-    <p>${esc(e.source)}. ${num(e.rows)} rows imported, ${num(e.skipped)} skipped. Collected ${when(e.uploaded)}.</p><code>SHA-256 ${esc(e.sha256)}</code>${S.case.synthetic ? `<p><button data-tam="${e.id}">Demo: alter or restore file</button>${e.kind === 'devices' ? ` <button data-tam="${e.id}" data-target="record">Demo: alter or restore one record</button>` : ''}</p>` : ''}</div>`).join('') || '<p>No evidence yet. Import towers first.</p>'}`;
+    <p>${esc(e.source)}. ${num(e.rows)} rows imported, ${num(e.skipped)} skipped. Collected ${when(e.uploaded)}.</p><code>SHA-256 ${esc(e.sha256)}</code>${S.case.synthetic && officer() ? `<p><button data-tam="${e.id}">Demo: alter or restore file</button>${e.kind === 'devices' ? ` <button data-tam="${e.id}" data-target="record">Demo: alter or restore one record</button>` : ''}</p>` : ''}</div>`).join('') || '<p>No evidence yet. Import towers first.</p>'}`;
     $('#ver').onclick = () => act(async () => {
       const r = await api(`/api/cases/${S.case.id}/verify`, {});
       r.files.forEach(f => { const e = panel.querySelector(`[data-v="${f.id}"]`); e.textContent = f.ok ? '✓ File and records match' : f.file_ok ? '✕ Records changed' : '✕ File changed'; e.className = f.ok ? 'ok' : 'bad'; });
       const ok = r.ok;
       $('#vres').innerHTML = `<p class="${ok ? 'ok' : 'bad'}">${ok ? '✓ Files, imported records and saved results match the audit log.' : `✕ The agent is blocked. ${esc(r.problems.join('. '))}.`}</p>`;
     });
-    $('#up').onclick = () => dialog('Add evidence', `<label>Type<select name="kind"><option value="towers">Towers (OpenCellID CSV)</option><option value="devices">Device records</option><option value="signals">Signal measurements</option></select></label>
+    if (officer()) $('#up').onclick = () => dialog('Add evidence', `<label>Type<select name="kind"><option value="towers">Towers (OpenCellID CSV)</option><option value="devices">Device records</option><option value="signals">Signal measurements</option></select></label>
       <label>Source<input name="source" required minlength="3" placeholder="Who supplied the file"></label><label>CSV file<input type="file" name="file" accept=".csv" required></label><label class="check"><input type="checkbox" name="synthetic" value="true"> This is synthetic data</label>`,
       f => api(`/api/cases/${S.case.id}/evidence`, f));
     panel.querySelectorAll('[data-tam]').forEach(b => b.onclick = () => act(async () => { await api(`/api/evidence/${b.dataset.tam}/simulate-tampering?target=${b.dataset.target || 'file'}`, {}); $('#vres').innerHTML = ''; panel.querySelectorAll('[data-v]').forEach(e => e.textContent = ''); }, 'Changed. Run the integrity check'));
@@ -143,7 +152,7 @@ function chart(id, type, labels, data, label) {
 function show(t) {
   tab = t; charts.forEach(c => c.destroy()); charts = [];
   document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-selected', b.dataset.t === t));
-  if (!S) { panel.innerHTML = '<h2>No case open</h2><p>Load the demo case to try CellTrace with synthetic data, or create a new case.</p>'; return; }
+  if (!S) { panel.innerHTML = '<h2>No case open</h2><p>' + (officer() ? 'Load the demo case to try CellTrace with synthetic data, or create a new case.' : 'Cases appear here when an officer creates them.') + '</p>'; return; }
   Promise.resolve(VIEWS[t]()).catch(e => toast(e.message));
 }
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => { show(b.dataset.t); panel.scrollTop = 0; });
@@ -157,7 +166,7 @@ function dialog(title, fields, submit) {
 }
 const incidentForm = () => dialog('Add incident', `<label>Name<input name="label" required minlength="2"></label><div class="two"><label>Latitude<input name="lat" type="number" step="any" required></label><label>Longitude<input name="lon" type="number" step="any" required></label></div><label>Start (IST)<input name="start" type="datetime-local" required></label><label>End (IST)<input name="end" type="datetime-local" required></label>`,
   f => { const t = k => Date.parse(f.get(k) + ':00+05:30') / 1000; return api(`/api/cases/${S.case.id}/incidents`, {label: f.get('label'), lat: +f.get('lat'), lon: +f.get('lon'), start: t('start'), end: t('end')}); });
-$('#new').onclick = () => dialog('New case', '<label>Title<input name="title" required minlength="3"></label><label>Officer<input name="officer" required minlength="2"></label><label>Authorisation reference<input name="auth_ref" required minlength="3"></label>',
+$('#new').onclick = () => dialog('New case', '<label>Title<input name="title" required minlength="3"></label><label>Authorisation reference<input name="auth_ref" required minlength="3"></label>',
   async f => ({open: (await api('/api/cases', Object.fromEntries(f))).id}));
 $('#demo').onclick = () => { toast('Creating synthetic records…'); act(async () => refresh((await api('/api/demo', {})).id), 'Demo case ready'); };
 $('#case').onchange = e => act(() => refresh(+e.target.value));
@@ -165,7 +174,7 @@ $('#case').onchange = e => act(() => refresh(+e.target.value));
 async function refresh(id) {
   const list = await api('/api/cases'), sel = $('#case');
   const want = id || S?.case.id || list[0]?.id, changed = want !== S?.case.id;
-  sel.innerHTML = list.map(c => `<option value="${c.id}">${c.id}. ${esc(c.title)}</option>`).join(''); sel.hidden = !list.length;
+  sel.innerHTML = list.map(c => `<option value="${c.id}">${c.waiting ? `(${c.waiting} to approve) ` : ''}${c.id}. ${esc(c.title)}</option>`).join(''); sel.hidden = !list.length;
   if (want) {
     [S, towers] = await Promise.all([api(`/api/cases/${want}`), api(`/api/cases/${want}/towers`)]);
     sel.value = want;
@@ -176,5 +185,15 @@ async function refresh(id) {
   }
   const y = panel.scrollTop; show(tab); panel.scrollTop = changed ? 0 : y;
 }
-api('/api/status').then(s => $('#planner').textContent = s.planner);
-act(() => refresh());
+async function start() {
+  me = await api('/api/me');
+  $('#login').hidden = true; $('#planner').textContent = me.planner; $('#who').textContent = me.name.endsWith(`(${me.role})`) ? me.name : `${me.name}, ${me.role}`;
+  $('#new').hidden = $('#demo').hidden = !officer(); if (!officer()) tab = 'leads';
+  await refresh();
+}
+$('#login form').onsubmit = async e => {
+  e.preventDefault(); const f = e.target; $('#lerr').textContent = '';
+  try { await api('/api/login', {username: f.username.value, password: f.password.value}); location.reload(); } catch (x) { $('#lerr').textContent = x.message; f.password.value = ''; }
+};
+$('#out').onclick = () => act(async () => { await api('/api/logout', {}); location.reload(); });
+start().catch(() => {});

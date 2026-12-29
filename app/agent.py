@@ -5,7 +5,7 @@ read-only with respect to evidence.
 """
 import re
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from . import llm, scoring
 from .db import Case, Device, Event, Evidence, Exclusion, Lead, Step, Tower, now
@@ -68,7 +68,7 @@ def _llm_plan():
         return None
 
 
-def propose_plan(db, case: Case):
+def propose_plan(db, case: Case, user):
     if len(scoring.incidents(db, case.id)) < 2:
         raise Refused("Add at least two incidents first")
     if not db.scalar(select(Event.id).where(Event.case_id == case.id).limit(1)):
@@ -79,7 +79,7 @@ def propose_plan(db, case: Case):
     for n, (tool, args, why) in enumerate(plan or PLAN, 1):
         db.add(Step(case_id=case.id, run=run, seq=n, planner=planner, tool=tool, args=dict(args), rationale=why))
     audit(db, case.id, "agent", "agent.plan_proposed", run=run, planner=planner,
-          tools=[p[0] for p in plan or PLAN])
+          tools=[p[0] for p in plan or PLAN], asked_by=user.label)
     return run
 
 
@@ -105,7 +105,7 @@ def _route(question):
     return tool, m, RULES
 
 
-def propose_answer(db, case: Case, question):
+def propose_answer(db, case: Case, user, question):
     tool, m, planner = _route(question)
     args = {}
     if tool in ("device_timeline", "explain_lead"):
@@ -115,7 +115,8 @@ def propose_answer(db, case: Case, question):
     run = _next_run(db, case.id)
     db.add(Step(case_id=case.id, run=run, seq=1, planner=planner, question=question[:500], tool=tool, args=args,
                 rationale=QUESTIONS[tool]))
-    audit(db, case.id, "agent", "agent.query_proposed", run=run, tool=tool, args=args, question=question[:500])
+    audit(db, case.id, "agent", "agent.query_proposed", run=run, tool=tool, args=args, question=question[:500],
+          asked_by=user.label)
 
 
 def _done(db, step, tool):
@@ -125,11 +126,11 @@ def _done(db, step, tool):
 
 def active_exclusions(db, case_id):
     return {x.device: x for x in db.scalars(select(Exclusion).where(
-        Exclusion.case_id == case_id, Exclusion.restored.is_(None)).order_by(Exclusion.id))}
+        Exclusion.case_id == case_id, Exclusion.status == "active").order_by(Exclusion.id))}
 
 
 def latest_leads(db, case_id):
-    """Leads from the newest ranking, without devices the officer has excluded."""
+    """Leads from the newest ranking, without devices that have an approved exclusion."""
     run = db.scalar(select(func.max(Lead.run)).where(Lead.case_id == case_id))
     return db.scalars(select(Lead).where(
         Lead.case_id == case_id, Lead.run == run, Lead.device.not_in(active_exclusions(db, case_id))
@@ -143,26 +144,56 @@ def ranking_is_stale(db, case_id):
     return bool(step) and set(step.result.get("excluded", [])) != set(active_exclusions(db, case_id))
 
 
-def exclude(db, case: Case, device, category, reason):
+def request_exclusion(db, case: Case, user, device, category, reason):
+    """Has no effect on the ranking until a supervisor approves it."""
     device = device.strip().upper()
     if not db.scalar(select(Device.id).where(Device.case_id == case.id, Device.token == device)):
         raise Refused(f"{device} does not exist in this case")
     if device in active_exclusions(db, case.id):
         raise Refused(f"{device} is already excluded")
+    if db.scalar(select(Exclusion.id).where(Exclusion.case_id == case.id, Exclusion.device == device,
+                                            Exclusion.status == "pending")):
+        raise Refused(f"A request for {device} is already waiting for a supervisor")
     linked = scoring.links(db, case.id)
     main = scoring.main_codes(linked).get(device, device)
     if main != device:
         raise Refused(f"{device} shares a phone or SIM with {main}. Exclude {main} to cover both")
-    db.add(Exclusion(case_id=case.id, device=device, category=category, reason=reason, created_by=case.officer))
-    audit(db, case.id, case.officer, "device.excluded", device=device, category=category, reason=reason,
+    row = Exclusion(case_id=case.id, device=device, category=category, reason=reason, created_by=user.label)
+    db.add(row)
+    db.flush()
+    audit(db, case.id, user.label, "exclusion.requested", id=row.id, device=device, category=category, reason=reason,
           linked=linked.get(device, []))
 
 
-def restore(db, case: Case, exclusion: Exclusion, reason):
-    if exclusion.restored is not None:
-        raise Refused(f"{exclusion.device} has already been restored")
-    exclusion.restored, exclusion.restore_reason = now(), reason
-    audit(db, case.id, case.officer, "device.restored", device=exclusion.device, reason=reason)
+def decide_exclusion(db, case: Case, user, row: Exclusion, approve, note):
+    if row.created_by == user.label:
+        raise Refused("A different person must decide this request")
+    if approve:
+        _require_integrity(db, case, "exclusion request")
+    # Matching on the status means that only one of two simultaneous decisions can succeed.
+    changed = db.execute(update(Exclusion).where(Exclusion.id == row.id, Exclusion.status == "pending").values(
+        status="active" if approve else "declined", decided=now(), decided_by=user.label, decision_note=note)).rowcount
+    if not changed:
+        raise Refused("This request has already been decided")
+    audit(db, case.id, user.label, "exclusion.approved" if approve else "exclusion.declined", id=row.id,
+          device=row.device, requested_by=row.created_by, note=note)
+
+
+def restore(db, case: Case, user, row: Exclusion, reason):
+    """Needs one person only, because it puts a device back in view."""
+    changed = db.execute(update(Exclusion).where(Exclusion.id == row.id, Exclusion.status == "active").values(
+        status="restored", restored=now(), restored_by=user.label, restore_reason=reason)).rowcount
+    if not changed:
+        raise Refused(f"{row.device} is not excluded")
+    audit(db, case.id, user.label, "device.restored", id=row.id, device=row.device, reason=reason)
+
+
+def _require_integrity(db, case, blocked):
+    if problems := check_integrity(db, case.id)["problems"]:
+        db.rollback()  # nothing is decided
+        audit(db, case.id, "system", "integrity.failed", problems=problems, blocked=blocked)
+        db.commit()
+        raise Refused("Blocked. " + ". ".join(problems))
 
 
 def _sources(db, event_ids):
@@ -230,7 +261,7 @@ def _execute(db, case, step):
                               skip=out)
         for n, x in enumerate(ranked, 1):
             db.add(Lead(case_id=case.id, run=step.run, rank=n, **x))
-        note = f". {len(dropped)} left out by officer exclusion: {', '.join(dropped)}" if dropped else ""
+        note = f". {len(dropped)} left out by approved exclusion: {', '.join(dropped)}" if dropped else ""
         return {"excluded": sorted(out), "summary": f"Shortlist of {len(ranked)} from {len(found)} devices near two or more "
                                                       f"incidents{note}. The person responsible may not be on it"}
     if tool == "link_evidence":
@@ -267,7 +298,8 @@ def _execute(db, case, step):
         lead = next((x for x in leads if x.device == device), None)
         out = active_exclusions(db, case.id).get(device)
         if out:
-            return {"summary": f"{device} was excluded by {out.created_by} ({out.category}): {out.reason}"}
+            return {"summary": f"{device} was excluded ({out.category}): {out.reason}. "
+                               f"Requested by {out.created_by}, approved by {out.decided_by}"}
         if not lead:
             return {"summary": f"{device} is not in the current leads"}
         return {"summary": f"Score {lead.score:g}/100. For: {'; '.join(lead.reasons)}. Against: "
@@ -278,30 +310,26 @@ def _execute(db, case, step):
             "sources": _sources(db, ids[:200])}
 
 
-def decide(db, step: Step, approve):
+def decide(db, step: Step, user, approve):
     case = db.get(Case, step.case_id)
     if step.status != "proposed":
         raise Refused("This step has already been decided")
     earlier = db.scalars(select(Step).where(Step.case_id == case.id, Step.run == step.run, Step.seq < step.seq)).all()
     if any(s.status == "proposed" for s in earlier):
         raise Refused("Decide the earlier steps first")
-    step.decided_by = case.officer
+    step.decided_by = user.label
     base = dict(run=step.run, step=step.seq, tool=step.tool, args=step.args, authorisation=case.auth_ref)
     if not approve:
         step.status = "rejected"
-        audit(db, case.id, case.officer, "step.rejected", **base)
+        audit(db, case.id, user.label, "step.rejected", **base)
         return
     lacking = [t for t in REQUIRES.get(step.tool, []) if _done(db, step, t) is None]
     if lacking:
         step.status, step.result = "skipped", {"summary": "Skipped: needs " + ", ".join(lacking)}
         audit(db, case.id, "system", "step.skipped", **base, needs=lacking)
         return
-    if problems := check_integrity(db, case.id)["problems"]:
-        db.rollback()  # the step stays undecided
-        audit(db, case.id, "system", "integrity.failed", problems=problems, blocked_step=step.tool)
-        db.commit()
-        raise Refused("Blocked. " + ". ".join(problems))
-    audit(db, case.id, case.officer, "step.approved", **base)
+    _require_integrity(db, case, step.tool)
+    audit(db, case.id, user.label, "step.approved", **base)
     step.result = _execute(db, case, step)
     step.status = "done"
     db.flush()

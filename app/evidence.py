@@ -143,27 +143,29 @@ def check_integrity(db, case_id):
     chain, case, problems = verify_audit(db), db.get(Case, case_id), []
     if not chain["ok"]:
         problems.append(f"The audit log was altered at entry {chain['broken_at']}")
-    created, collected, incs, out, reviews, steps, leads, identifiers = None, {}, {}, set(), {}, {}, {}, None
+    created, collected, incs, out, reviews, steps, leads, identifiers = None, {}, {}, {}, {}, {}, {}, None
     for a in db.scalars(select(Audit).where(Audit.case_id == case_id).order_by(Audit.id)):
         d = a.detail
         if a.action == "case.created":
-            created = (d["title"], d["authorisation"], a.actor)
+            created = (d["title"], d["authorisation"], a.actor, d.get("owner"))
         elif a.action == "evidence.collected":
             collected[d["evidence"]] = d
             identifiers = d.get("identifiers", identifiers)
         elif a.action == "incident.added":
             incs[d.get("id")] = d
-        elif a.action == "device.excluded":
-            out.add(d["device"])
-        elif a.action == "device.restored":
-            out.discard(d["device"])
+        elif a.action == "exclusion.requested":
+            out[d["id"]] = [d["device"], d["category"], d["reason"], a.actor, "pending", None, None, None, ""]
+        elif a.action in ("exclusion.approved", "exclusion.declined") and d["id"] in out:
+            out[d["id"]][4:7] = ["active" if a.action.endswith("approved") else "declined", a.actor, d["note"]]
+        elif a.action == "device.restored" and d.get("id") in out:
+            out[d["id"]][4], out[d["id"]][7:] = "restored", [a.actor, d["reason"]]
         elif a.action in ("lead.accepted", "lead.rejected"):
             reviews[d["run"], d["device"]] = (a.action[5:], d["note"])
         elif a.action == "step.completed":
             steps[d["run"], d["step"]] = d.get("result_sha256")
             if "leads_sha256" in d:
                 leads[d["run"]] = d["leads_sha256"]
-    if created != (case.title, case.auth_ref, case.officer):
+    if created != (case.title, case.auth_ref, case.officer, case.owner_id):
         problems.append("The case details were changed")
 
     files, evidence = [], db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.id)).all()
@@ -189,8 +191,10 @@ def check_integrity(db, case_id):
     now_incs = {i.id: incident_facts(i) for i in db.scalars(select(Incident).where(Incident.case_id == case_id))}
     if now_incs != incs:
         problems.append("The incidents were changed outside CellTrace")
-    active = db.scalars(select(Exclusion.device).where(Exclusion.case_id == case_id, Exclusion.restored.is_(None))).all()
-    if sorted(active) != sorted(out):
+    now_out = {x.id: [x.device, x.category, x.reason, x.created_by, x.status, x.decided_by, x.decision_note,
+                      x.restored_by, x.restore_reason]
+               for x in db.scalars(select(Exclusion).where(Exclusion.case_id == case_id))}
+    if now_out != out:
         problems.append("The exclusions were changed outside CellTrace")
     done = {(s.run, s.seq): s for s in db.scalars(select(Step).where(Step.case_id == case_id, Step.status == "done"))}
     if set(done) != set(steps) or any(step_hash(s) != steps[k] for k, s in done.items()):

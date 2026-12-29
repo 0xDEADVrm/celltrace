@@ -7,20 +7,41 @@ Agentic AI for cell tower intelligence and digital forensics. This is a hackatho
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m app.users demo
 .venv/bin/uvicorn app.main:app --port 8000
 ```
 
-Open http://127.0.0.1:8000 and choose **Load demo case**. After installation it runs without internet, except for the optional street map.
+`app.users demo` creates one officer and one supervisor and prints their passwords once. Run it again to replace them. Open http://127.0.0.1:8000, sign in as the officer and choose **Load demo case**. After installation it runs without internet, except for the optional street map.
 
 ## Demo script
 
 1. Load the demo case: 2,000 synthetic devices and 3 incidents.
 2. Choose **Propose investigation plan**. Nothing runs until you approve each step.
 3. Approve the steps, then open **Leads**. Show the reasons, points against and source rows.
-4. Exclude the second lead as a police device, with a reason. Run a new plan and show that the device leaves the ranking but stays in the report.
+4. Request an exclusion for the second lead as a police device. Sign in as the supervisor in a private window and approve it. Reload the officer's page, run a new plan and show that the device leaves the ranking but stays in the report.
 5. Accept or reject a lead with a note, then open the report.
 6. In **Evidence**, alter one database record and check integrity. Propose a new plan and try to approve a step: the agent is blocked.
 7. Restore the record and show the **Audit** tab.
+
+## Accounts and approvals
+
+| | Officer | Supervisor |
+|---|---|---|
+| See cases | Own cases only | All |
+| Create cases, add evidence, run the agent, review leads | Own cases only | No |
+| Request or restore an exclusion | Own cases only | No |
+| Approve or decline an exclusion | No | Yes, but never their own request |
+| Search history, check integrity, export reports | Own cases only | All |
+
+Add real accounts with a password prompt:
+
+```bash
+.venv/bin/python -m app.users add asha --name "Asha K" --role officer
+```
+
+`list` shows accounts and `disable USERNAME` closes one. Passwords need 12 characters and are stored as salted scrypt hashes. Five failed sign-ins lock an account for 5 minutes. Sessions end after an hour without use, or after 12 hours. Every action is logged under the signed-in person.
+
+Cases made before accounts existed have no owner, so only a supervisor can open them.
 
 ## How it works
 
@@ -30,7 +51,7 @@ Open http://127.0.0.1:8000 and choose **Load demo case**. After installation it 
 - An incident counts fully if the device was recorded during it, and less if only before or after. For a missed incident, a record in another area counts against the device; no record at all counts as unknown.
 - Records that share a phone (first 14 digits of the IMEI) or a SIM (IMSI) are joined. An identifier shared by more than 5 device codes is treated as copied or invalid.
 - The nearest tower of each operator within 3 km is always checked, because estimated coverage is often too small.
-- An officer can exclude a device with a verified reason to be there, such as a responder. Each exclusion needs a reason, is logged, can be reversed and always appears in the report.
+- An officer can ask to exclude a device with a verified reason to be there, such as a responder. It stays in the ranking until a supervisor approves. Requests, decisions and restorations are logged and appear in the report. Restoring needs one person, because it puts a device back in view.
 - Raw IMSI, IMEI and ICCID values are not written to the database. It keeps masked values and a keyed device code.
 - Each audit entry includes the hash of the entry before it. Before every agent step, CellTrace compares the stored files, imported records, incidents, exclusions, leads and saved results with that log. Any mismatch blocks the agent and marks the report.
 
@@ -111,8 +132,9 @@ To let someone else design a case without seeing the score, create a population 
 
 ## Not ready for real case data
 
-- No login or roles. The case officer's name is used for every action, and the server accepts local connections only.
-- One officer can exclude a device alone. Real use would need a second person to approve it.
+- No HTTPS, so the server accepts local connections only. There is no two-factor sign-in and no link to police sign-in systems.
+- Accounts are managed on the command line. Anyone who controls the server can create both an officer and a supervisor, so the two-person rule only holds if someone independent manages accounts.
+- A case has one officer. It cannot be shared or handed over.
 - Stored evidence files contain the original identifiers and are not encrypted.
 - Someone with full access to the machine could rewrite the whole audit chain, or remove its latest entries. Keep the hash from exported reports somewhere separate.
 - OpenCellID data is imported as CSV. There is no live API connection.

@@ -27,6 +27,31 @@ class Base(DeclarativeBase):
     pass
 
 
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(30), unique=True)
+    name: Mapped[str] = mapped_column(String(60))
+    role: Mapped[str] = mapped_column(String(20))  # officer | supervisor
+    password: Mapped[str] = mapped_column(String(200))  # salted scrypt hash
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    failed: Mapped[int] = mapped_column(default=0)
+    locked_until: Mapped[int] = mapped_column(default=0)
+
+    @property
+    def label(self):
+        return f"{self.name} ({self.username})"
+
+
+class Login(Base):
+    """An open session. Only a hash of the cookie is stored."""
+    __tablename__ = "logins"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    last_seen: Mapped[int]
+    expires: Mapped[int]
+
+
 class Case(Base):
     __tablename__ = "cases"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -34,6 +59,7 @@ class Case(Base):
     officer: Mapped[str] = mapped_column(String(100))
     auth_ref: Mapped[str] = mapped_column(String(100))
     synthetic: Mapped[bool] = mapped_column(Boolean, default=False)
+    owner_id: Mapped[int | None]  # the officer who may work on it
     created: Mapped[int] = mapped_column(default=now)
 
 
@@ -152,7 +178,10 @@ class Lead(Base):
 
 
 class Exclusion(Base):
-    """A device the officer ruled out, such as a responder. Rows are never deleted."""
+    """A device to rule out, such as a responder. Rows are never deleted.
+
+    An officer requests it and a supervisor decides. Only "active" rows affect a ranking.
+    """
     __tablename__ = "exclusions"
     id: Mapped[int] = mapped_column(primary_key=True)
     case_id: Mapped[int] = mapped_column(ForeignKey("cases.id"), index=True)
@@ -161,7 +190,12 @@ class Exclusion(Base):
     reason: Mapped[str] = mapped_column(Text)
     created: Mapped[int] = mapped_column(default=now)
     created_by: Mapped[str] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(20), default="pending")  # pending | active | declined | restored
+    decided: Mapped[int | None]
+    decided_by: Mapped[str | None] = mapped_column(String(100))
+    decision_note: Mapped[str | None] = mapped_column(Text)
     restored: Mapped[int | None]
+    restored_by: Mapped[str | None] = mapped_column(String(100))
     restore_reason: Mapped[str] = mapped_column(Text, default="")
 
 
@@ -179,7 +213,15 @@ class Audit(Base):
 
 
 Base.metadata.create_all(engine)
-with engine.begin() as _c:  # databases made before linking existed
-    _have = {r[1] for r in _c.exec_driver_sql("PRAGMA table_info(devices)")}
-    for _name in {"phone", "sim"} - _have:
-        _c.exec_driver_sql(f"ALTER TABLE devices ADD COLUMN {_name} VARCHAR(20) NOT NULL DEFAULT ''")
+
+# Columns added after the first version, for databases that already exist.
+ADDED = {"devices": {"phone": "VARCHAR(20) NOT NULL DEFAULT ''", "sim": "VARCHAR(20) NOT NULL DEFAULT ''"},
+         "cases": {"owner_id": "INTEGER"},
+         "exclusions": {"status": "VARCHAR(20) NOT NULL DEFAULT 'pending'", "decided": "INTEGER",
+                        "decided_by": "VARCHAR(100)", "decision_note": "TEXT", "restored_by": "VARCHAR(100)"}}
+with engine.begin() as _c:
+    for _table, _columns in ADDED.items():
+        _have = {r[1] for r in _c.exec_driver_sql(f"PRAGMA table_info({_table})")}
+        for _name, _type in _columns.items():
+            if _name not in _have:
+                _c.exec_driver_sql(f"ALTER TABLE {_table} ADD COLUMN {_name} {_type}")

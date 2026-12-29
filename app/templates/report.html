@@ -24,9 +24,10 @@ code{font-size:11px;word-break:break-all}.banner{border:2px solid #191919;paddin
 <table><tr><th style="width:50%">Reasons<th>Points against</tr><tr><td>{% for r in x.reasons %}{{ r }}.<br>{% endfor %}<td>{% for r in x.counter %}{{ r }}.<br>{% endfor %}</tr></table>
 <small>Sources: {% for s in x.sources %}{{ s.ref }} ({{ s.time }}, cell {{ s.cell_id }}){{ "; " if not loop.last }}{% else %}not linked{% endfor %}</small></article>
 {% else %}<p>No leads.</p>{% endfor %}
-<h2>Devices excluded by the officer</h2>
-{% if exclusions %}<table><tr><th>Device<th>Type and reason<th>Excluded<th>Restored</tr>
-{% for x in exclusions %}<tr><td>{{ x.device }}<td>{{ x.category|capitalize }}: {{ x.reason }}<td>{{ x.created_by }}, {{ x.created|ist }}<td>{% if x.restored %}{{ x.restored|ist }}: {{ x.restore_reason }}{% else %}No{% endif %}</tr>{% endfor %}</table>
+<h2>Device exclusions</h2>
+<p>An exclusion takes effect only after a supervisor approves the officer's request.</p>
+{% if exclusions %}<table><tr><th>Device<th>Type and reason<th>Requested<th>Decision<th>Restored</tr>
+{% for x in exclusions %}<tr><td>{{ x.device }}<td>{{ x.category|capitalize }}: {{ x.reason }}<td>{{ x.created_by }}, {{ x.created|ist }}<td>{% if x.decided %}{{ 'Declined' if x.status == 'declined' else 'Approved' }} by {{ x.decided_by }}, {{ x.decided|ist }}: {{ x.decision_note }}{% else %}Waiting. Not in effect{% endif %}<td>{% if x.restored %}{{ x.restored_by }}, {{ x.restored|ist }}: {{ x.restore_reason }}{% else %}No{% endif %}</tr>{% endfor %}</table>
 {% else %}<p>None.</p>{% endif %}
 <h2>Evidence and integrity</h2><table><tr><th>ID<th>File and source<th>SHA-256 at collection<th>Now</tr>
 {% for e in evidence %}<tr><td>E{{ e.id }}<td>{{ e.filename }}<br>{{ e.source }}<br>{{ e.uploaded|ist }}<td><code>{{ e.expected }}</code><td>File: {{ "match" if e.file_ok else "CHANGED" }}<br>Records: {{ "match" if e.records_ok else "CHANGED" }}</tr>{% endfor %}</table>
