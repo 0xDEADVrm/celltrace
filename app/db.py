@@ -17,6 +17,7 @@ Session = sessionmaker(engine, expire_on_commit=False)
 def _pragmas(conn, _):
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA secure_delete=ON")  # overwrite deleted live readings
 
 
 def now():
@@ -197,6 +198,52 @@ class Exclusion(Base):
     restored: Mapped[int | None]
     restored_by: Mapped[str | None] = mapped_column(String(100))
     restore_reason: Mapped[str] = mapped_column(Text, default="")
+
+
+class LiveSession(Base):
+    __tablename__ = "live_sessions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    case_id: Mapped[int] = mapped_column(ForeignKey("cases.id"), index=True)
+    started: Mapped[int] = mapped_column(default=now)
+    started_by: Mapped[str] = mapped_column(String(100))
+    ends: Mapped[int]
+    ended: Mapped[int | None]
+    invited: Mapped[int] = mapped_column(default=0)
+    wiped: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class LivePhone(Base):
+    """A phone whose owner was invited. It counts only once "consented" is set. No phone identifiers."""
+    __tablename__ = "live_phones"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("live_sessions.id"), index=True)
+    number: Mapped[int]
+    code_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    code_expires: Mapped[int]
+    token_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    name: Mapped[str] = mapped_column(String(20), default="")
+    gps: Mapped[bool] = mapped_column(Boolean, default=False)
+    simulated: Mapped[bool] = mapped_column(Boolean, default=False)
+    consented: Mapped[int | None]
+    last_seen: Mapped[int | None]
+    last_reading: Mapped[int | None]
+    stopped: Mapped[int | None]
+
+
+class LivePoint(Base):
+    __tablename__ = "live_points"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    phone_id: Mapped[int] = mapped_column(ForeignKey("live_phones.id"), index=True)
+    ts: Mapped[int]
+    cell_id: Mapped[str | None] = mapped_column(String(60))
+    radio: Mapped[str | None] = mapped_column(String(10))
+    dbm: Mapped[float | None]
+    rsrp: Mapped[float | None]
+    rsrq: Mapped[float | None]
+    sinr: Mapped[float | None]
+    lat: Mapped[float | None]
+    lon: Mapped[float | None]
+    accuracy: Mapped[float | None]
 
 
 class Audit(Base):

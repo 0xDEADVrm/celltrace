@@ -2,7 +2,7 @@
 
 Agentic AI for cell tower intelligence and digital forensics. This is a hackathon prototype. Use synthetic or public data only.
 
-See the [abstract](docs/abstract.md), the [pitch slides](docs/CellTrace-pitch.pptx) and the [pitch and demo guide](docs/pitch.md).
+See the [abstract](docs/abstract.md), the [pitch slides](docs/CellTrace-pitch.pptx) and the [pitch and demo guide](docs/pitch.md). To connect real phones, see the [live mode guide](docs/live.md).
 
 ## Run
 
@@ -74,6 +74,17 @@ CELLTRACE_LLM=ollama CELLTRACE_LLM_MODEL=llama3.1:8b .venv/bin/python -m app.che
 ```
 
 Tested on 29 December 2026 with Llama 3.1 8B (Q4) on 4 processor cores without a graphics card: 12 of 12 checks passed. A plan took 37 to 51 seconds, a report 31 to 33 and a question about 4. In these tests the model always chose the same seven steps as the rules.
+
+## Live mode
+
+Shows Android phones on the map a few seconds after each reading, but only phones whose owners agree on the phone itself. See the [live mode guide](docs/live.md).
+
+- **What is sent:** serving tower, signal strength and, if the owner separately agrees, location. The phone script does not read the phone number, IMEI, IMSI, calls or messages.
+- **Consent:** each phone needs a one-time code, a typed YES and an open Termux window. The owner can stop and delete at any time. Sessions last 4 hours at most.
+- **Separation:** live readings never enter evidence, a ranking or a report. The audit log records a phone's number, never its owner's name.
+- **Deletion:** names and readings are deleted 24 hours after a session ends. This needs CellTrace to be running, so it happens at the next use if it was closed.
+- **Network:** `app.receiver` is a separate program with four routes over HTTPS on the local network. Phones check its key before sending. The dashboard stays on this computer.
+- **Tested so far:** with stand-ins for the Termux commands and a simulated phone, not yet with a real Android phone.
 
 ## Evidence formats (CSV)
 

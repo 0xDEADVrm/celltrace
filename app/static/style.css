@@ -9,7 +9,7 @@ button{cursor:pointer}button:hover{border-color:var(--dim)}button.main{backgroun
 main{flex:1;display:grid;grid-template-columns:1fr minmax(420px,46%);min-height:0}
 #mapwrap{position:relative;min-height:320px}#map{position:absolute;inset:0;background:#e9ecef}
 #legend{position:absolute;left:10px;bottom:10px;z-index:500;background:var(--card);padding:6px 10px;border-radius:6px;border:1px solid var(--line);font-size:12px;max-width:80%}
-.k{display:inline-block;width:10px;height:10px;border-radius:50%;margin:0 3px 0 8px}.k.inc{background:var(--red)}.k.tow{background:#7b828a}.k.hit{background:var(--blue)}
+.k{display:inline-block;width:10px;height:10px;border-radius:50%;margin:0 3px 0 8px}.k.inc{background:var(--red)}.k.tow{background:#7b828a}.k.hit{background:var(--blue)}.k.liv{background:var(--green)}
 #side{display:flex;flex-direction:column;min-height:0;border-left:1px solid var(--line);background:var(--card)}
 nav{display:flex;border-bottom:1px solid var(--line);overflow-x:auto}nav button{border:0;border-radius:0;padding:10px 13px;border-bottom:3px solid transparent}
 nav button[aria-selected=true]{border-color:var(--btn);font-weight:600}#panel{padding:16px;overflow:auto;flex:1}
@@ -27,3 +27,4 @@ form{display:grid;gap:8px}form label{display:grid;gap:3px}form label.check{displ
 .note{background:#fff3cd;padding:8px 10px;border-radius:6px}
 #login{position:fixed;inset:0;z-index:2000;background:var(--bg);display:grid;place-items:center}#login[hidden]{display:none}
 #login form{background:var(--card);width:min(340px,92vw);padding:24px}#login h1{font-size:20px;margin:0}#lerr{margin:0;font-weight:400}#lerr:empty{display:none}
+.qr svg{display:block;margin:10px auto;max-width:100%;height:auto}#cmd{display:block;background:var(--bg);padding:8px;border-radius:6px;user-select:all}

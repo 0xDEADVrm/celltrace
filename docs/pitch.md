@@ -36,6 +36,12 @@ Finding phones near several crimes is not new. Our focus is the shortlist: every
 **What makes it agentic?**
 The agent plans steps, picks tools, runs them after approval, links evidence, drafts the report and answers questions. A local language model (Llama 3.1 8B) can plan the steps, choose the tool for a question and pick the key points for the report. It runs on our own machine, so no case data leaves it. If its answer fails a check, fixed rules take over.
 
+**Is it real-time?**
+Live mode is: our own phones, with consent, send their tower and signal every 5 seconds. *Only say this after testing it on a real phone.* The investigation part works on supplied records, because that is how police receive them.
+
+**Could you track any phone with this?**
+No. The owner has to run it on their own phone and type YES. It has no way to locate another phone.
+
 **Does the plan change from case to case?**
 Not much yet. In our tests the model chose the same seven steps each time, with small freedom over settings. A plan that adapts to results is our next step.
 

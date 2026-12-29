@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import agent, auth, llm, radio, scoring, synth
+from . import agent, auth, live, llm, radio, scoring, synth
 from .auth import current_user, get_db, officer, supervisor
 from .db import Audit, Case, Device, Event, Evidence, Exclusion, Incident, Lead, Signal, Step, Tower, User, now
 from .evidence import (STORE, BadEvidence, audit, check_integrity, incident_facts, ingest, ist, verify_audit)
@@ -133,6 +133,10 @@ class Credentials(BaseModel):
 
 class Question(BaseModel):
     question: str = Field(min_length=3, max_length=500)
+
+
+class LiveStart(BaseModel):
+    minutes: int = Field(60, ge=5, le=240)
 
 
 @app.get("/")
@@ -376,6 +380,40 @@ def history(start: int | None = None, end: int | None = None, operator: str = ""
 def audit_log(case=Depends(get_case), db=Depends(get_db)):
     rows = db.scalars(select(Audit).where(Audit.case_id == case.id).order_by(Audit.id.desc()).limit(500))
     return {"chain": verify_audit(db), "entries": [as_dict(a) | {"time": ist(a.ts)} for a in rows]}
+
+
+@app.get("/api/cases/{case_id}/live")
+def live_state(case=Depends(get_case), db=Depends(get_db)):
+    return live.state(db, case)
+
+
+@app.post("/api/cases/{case_id}/live/start")
+def live_start(body: LiveStart, case=Depends(my_case), user=Depends(officer), db=Depends(get_db)):
+    live.start(db, case, user, body.minutes)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/cases/{case_id}/live/invite")
+def live_invite(case=Depends(my_case), user=Depends(officer), db=Depends(get_db)):
+    out = live.invite(db, case, user)
+    db.commit()
+    return out
+
+
+@app.post("/api/cases/{case_id}/live/stop")
+def live_stop(case=Depends(my_case), user=Depends(officer), db=Depends(get_db)):
+    live.stop(db, case, user)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/cases/{case_id}/live/delete")
+def live_delete(case=Depends(my_case), user=Depends(officer), db=Depends(get_db)):
+    live.erase(db, case, user)
+    db.commit()
+    live.scrub()
+    return {"ok": True}
 
 
 def _safe(value):
