@@ -8,9 +8,10 @@ This assumes about 5 minutes. Check the organisers' time limit first.
 |---|---|---|
 | 0:00 | Cover | Introduce the team |
 | 0:15 | Problem | Explain why location evidence is slow and risky |
-| 0:50 | Workflow | Point out the two officer steps |
-| 1:20 | Live demo | Follow the steps below |
-| 3:40 | Results | Say that it gives a useful shortlist, not a name, and state where it fails |
+| 0:40 | Our focus | Say what is different. Do not claim to be first or the only one |
+| 1:05 | Workflow | Point out the two officer steps |
+| 1:30 | Live demo | Follow the steps below |
+| 3:45 | Results | Say that it gives a useful shortlist, not a name, and state where it fails |
 | 4:20 | Next steps | Finish with the ask |
 
 ## Live demo
