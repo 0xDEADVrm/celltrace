@@ -3,3 +3,7 @@ data/
 __pycache__/
 .pytest_cache/
 blind-case/
+404.csv*
+405.csv*
+towers.csv
+celltrace_phone.py

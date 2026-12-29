@@ -2,7 +2,7 @@
 
 Agentic AI for cell tower intelligence and digital forensics. This is a hackathon prototype. Use synthetic or public data only.
 
-See the [abstract](docs/abstract.md), the [pitch slides](docs/CellTrace-pitch.pptx) and the [pitch and demo guide](docs/pitch.md). To connect real phones, see the [live mode guide](docs/live.md).
+See the [abstract](docs/abstract.md), the [pitch slides](docs/CellTrace-pitch.pptx) and the [pitch and demo guide](docs/pitch.md). For step-by-step setup, including phones and the language model, see the **[full guide](docs/guide.md)**.
 
 ## Run
 
@@ -77,7 +77,7 @@ Tested on 29 December 2026 with Llama 3.1 8B (Q4) on 4 processor cores without a
 
 ## Live mode
 
-Shows Android phones on the map a few seconds after each reading, but only phones whose owners agree on the phone itself. See the [live mode guide](docs/live.md).
+Shows Android phones on the map a few seconds after each reading, but only phones whose owners agree on the phone itself. See [part 4 of the full guide](docs/guide.md#4-connect-an-android-phone-optional).
 
 - **What is sent:** serving tower, signal strength and, if the owner separately agrees, location. The phone script does not read the phone number, IMEI, IMSI, calls or messages.
 - **Consent:** each phone needs a one-time code, a typed YES and an open Termux window. The owner can stop and delete at any time. Sessions last 4 hours at most.
