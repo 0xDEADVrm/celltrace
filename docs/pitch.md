@@ -10,7 +10,7 @@ This assumes about 5 minutes. Check the organisers' time limit first.
 | 0:15 | Problem | Explain why location evidence is slow and risky |
 | 0:50 | Workflow | Point out the two officer steps |
 | 1:20 | Live demo | Follow the steps below |
-| 3:40 | Results | Say plainly that a simple rule did as well, and what you will do about it |
+| 3:40 | Results | Say that it gives a useful shortlist, not a name, and state where it fails |
 | 4:20 | Next steps | Finish with the ask |
 
 ## Live demo
@@ -39,7 +39,7 @@ An officer must be able to explain and repeat a score. Fixed rules give the same
 A score is only a review order. Each lead shows points against, and a phone does not prove who held it. In our tests, a responder reached the shortlist in every case until an officer excluded that device.
 
 **How accurate is it on real data?**
-We do not know. We tested only on data we generated, and a simple rule ranked the planted device first in 19 of 20 cases against 17 for our score. In harder tests, an offender who kept using the phone was ranked first in only 4 of 30 cases, and in the top five in 21. The next step is authorised, anonymised records from closed cases.
+We do not know. We tested only on data we generated. In our harder cases, an offender who kept using the phone was in the top five in all 30, but ranked first in only 9. The next step is authorised, anonymised records from closed cases.
 
 **What stops an officer from hiding a suspect's phone with an exclusion?**
 The reason, name and time are logged and appear in every report. One officer can still do it alone, so real use needs a second approval.
@@ -47,8 +47,11 @@ The reason, name and time are logged and appear in every report. One officer can
 **Would the report be accepted in court?**
 We do not claim that. It gives hashes, sources and an audit log to support the process. Legal certification and admissibility need expert review.
 
-**If a simple rule does as well, why use CellTrace?**
-The ranking is not our proven strength yet. What works today is the process: officer approval, reasons for and against, exact source rows and tamper checks. Our next test uses harder cases written by someone who has not seen the scoring.
+**Is it better than a simple rule?**
+Somewhat, in our tests. For an offender who changed SIM each time, the simple rule had them in the top five in 21 of 30 cases and CellTrace in 30. Much of that gain assumes responders arrive after an incident, which our test data was built to show. It needs checking on real cases.
+
+**When does it fail?**
+When the offender leaves the phone at home, or changes both phone and SIM, they are not on the list at all. When one of three incidents left no record, it does no better than chance.
 
 **How is this different from existing call-record analysis tools?**
 They also find common numbers across towers. We focus on showing the evidence against each lead and logging every decision. *Look up the tools the Tamil Nadu Police use and prepare a specific comparison.*
@@ -69,4 +72,4 @@ We calculate it from the channel number. OpenCellID does not supply that number,
 The database keeps masked identifiers and a keyed device code. The original evidence files still contain full identifiers and are not encrypted yet, so the prototype must not hold real records.
 
 **What if a suspect changes SIM or phone?**
-CellTrace treats each SIM and phone pair as one device, so a change creates a new one. Linking changed SIMs or phones is future work.
+CellTrace joins records that share either the phone (IMEI) or the SIM (IMSI), and says so on the lead. If both change together, nothing links them. IMEIs can also be copied, so the officer must confirm the match.

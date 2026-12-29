@@ -37,15 +37,15 @@ def run(job):
         for kind in ("towers", "devices"):
             ingest(db, case, kind, kind, data["files"][kind], "synthetic", True, "eval")
         towers = scoring.incident_towers(db, case.id, 300)
-        found = scoring.co_located(db, case.id, towers, 30)["candidates"]
-        base = scoring.baseline(db, case.id, towers, found, 30)
-        quiet = scoring.silence(db, case.id, found)
+        near = scoring.co_located(db, case.id, towers, 30)
+        base = scoring.baseline(db, case.id, towers, near, 30)
+        quiet = scoring.silence(db, case.id, near)
         target, responder = (token(data["truth"][r][0]) for r in ("target", "responder"))
-        out = []
+        found, out = near["candidates"], []
         for removed in (None, responder):
             left = {d: h for d, h in found.items() if d != removed}
             lists = [sorted(left, key=lambda d: (not quiet[d]["silent"], -len(left[d]), d))]
-            lists += [[x["device"] for x in scoring.rank(db, case.id, left, b, q, len(left))]
+            lists += [[x["device"] for x in scoring.rank(db, case.id, near, b, q, len(found), skip=[removed])]
                       for b, q in ((base, quiet), (None, quiet), (base, None))]
             out.append([order[:1] == [target] for order in lists])
         db.rollback()

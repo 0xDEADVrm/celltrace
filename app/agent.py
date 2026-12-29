@@ -14,7 +14,7 @@ from .evidence import audit, check_integrity, ist, leads_hash, step_hash
 RULES = "Rule-based planner"
 PLAN = [  # tool, default args, rationale
     ("find_incident_towers", {"radius_m": 300}, "Find towers whose estimated coverage reaches each incident."),
-    ("find_co_located", {"window_min": 30}, "Find devices recorded near two or more incidents in the time window."),
+    ("find_co_located", {"window_min": 30}, "Find devices recorded near two or more incidents, joining records that share a phone or SIM."),
     ("check_routine", {}, "Compare with other days, so residents and regular visitors are not treated as unusual."),
     ("check_inactivity", {}, "Check whether any of these devices went quiet after the last incident."),
     ("rank_leads", {"limit": 10}, "Score the devices with fixed rules, and list reasons for and against each."),
@@ -149,8 +149,13 @@ def exclude(db, case: Case, device, category, reason):
         raise Refused(f"{device} does not exist in this case")
     if device in active_exclusions(db, case.id):
         raise Refused(f"{device} is already excluded")
+    linked = scoring.links(db, case.id)
+    main = scoring.main_codes(linked).get(device, device)
+    if main != device:
+        raise Refused(f"{device} shares a phone or SIM with {main}. Exclude {main} to cover both")
     db.add(Exclusion(case_id=case.id, device=device, category=category, reason=reason, created_by=case.officer))
-    audit(db, case.id, case.officer, "device.excluded", device=device, category=category, reason=reason)
+    audit(db, case.id, case.officer, "device.excluded", device=device, category=category, reason=reason,
+          linked=linked.get(device, []))
 
 
 def restore(db, case: Case, exclusion: Exclusion, reason):
@@ -185,7 +190,8 @@ def _narrative(db, case, leads):
     if not leads:
         return "No device was recorded near two or more incidents in the chosen window.", RULES
     top = leads[0]
-    return (f"{len(leads)} device leads were ranked for review. The highest-priority lead is {top.device} with a "
+    return (f"{len(leads)} device leads were shortlisted for review. The person responsible may not be among them. "
+            f"The first lead to review is {top.device} with a "
             f"triage score of {top.score:g} out of 100. {'. '.join(top.reasons)}. Points against: "
             f"{'. '.join(top.counter)}. These leads need independent corroboration before any action."), RULES
 
@@ -203,28 +209,30 @@ def _execute(db, case, step):
             seen = ", ".join(map(str, r["devices_per_incident"].values()))
             return r | {"summary": f"Devices near each incident: {seen}. "
                                    f"{len(r['candidates'])} were near two or more"}
-        found = _done(db, step, "find_co_located")["candidates"]
+        near = _done(db, step, "find_co_located")
+        found = near["candidates"]
         if tool == "check_routine":
             window = db.scalar(select(Step.args).where(Step.case_id == case.id, Step.run == step.run,
                                                        Step.tool == "find_co_located"))["window_min"]
-            base = scoring.baseline(db, case.id, towers, found, window)
+            base = scoring.baseline(db, case.id, towers, near, window)
             usual = sum(any(b["other_days_present"] > .15 * b["days_compared"] for b in v.values())
                         for v in base.values())
             return {"baseline": base, "summary": f"{usual} of {len(found)} devices are regularly near "
                                                  "at least one incident area"}
         if tool == "check_inactivity":
-            quiet = scoring.silence(db, case.id, found)
+            quiet = scoring.silence(db, case.id, near)
             return {"silence": quiet, "summary": f"{sum(q['silent'] for q in quiet.values())} of {len(found)} "
                                                  "devices went quiet after the last incident"}
         base, quiet = _done(db, step, "check_routine"), _done(db, step, "check_inactivity")
         out = active_exclusions(db, case.id)
         dropped = [d for d in found if d in out]
-        found = {d: h for d, h in found.items() if d not in out}
-        ranked = scoring.rank(db, case.id, found, base and base["baseline"], quiet and quiet["silence"], a["limit"])
+        ranked = scoring.rank(db, case.id, near, base and base["baseline"], quiet and quiet["silence"], a["limit"],
+                              skip=out)
         for n, x in enumerate(ranked, 1):
             db.add(Lead(case_id=case.id, run=step.run, rank=n, **x))
         note = f". {len(dropped)} left out by officer exclusion: {', '.join(dropped)}" if dropped else ""
-        return {"excluded": sorted(out), "summary": f"{len(ranked)} leads ranked for review{note}"}
+        return {"excluded": sorted(out), "summary": f"Shortlist of {len(ranked)} from {len(found)} devices near two or more "
+                                                      f"incidents{note}. The person responsible may not be on it"}
     if tool == "link_evidence":
         found, total = _done(db, step, "find_co_located")["candidates"], 0
         for lead in db.scalars(select(Lead).where(Lead.case_id == case.id, Lead.run == step.run)):
@@ -255,6 +263,7 @@ def _execute(db, case, step):
     if not db.scalar(select(Device.id).where(Device.case_id == case.id, Device.token == device)):
         return {"summary": f"{device} does not exist in this case"}
     if tool == "explain_lead":
+        device = scoring.main_codes(scoring.links(db, case.id)).get(device, device)
         lead = next((x for x in leads if x.device == device), None)
         out = active_exclusions(db, case.id).get(device)
         if out:

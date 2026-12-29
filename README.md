@@ -26,7 +26,10 @@ Open http://127.0.0.1:8000 and choose **Load demo case**. After installation it 
 
 - The agent plans steps, runs approved tools, links evidence, drafts the report and answers questions.
 - `app/scoring.py` calculates every score with fixed rules. A language model never changes a score.
-- Score out of 100: near several incidents (50), unusual for that device (35), went inactive (15). It sets review order and is not a probability.
+- Score out of 100: near several incidents (70), unusual for that device (20), went inactive (10). It sets review order and is not a probability. The weights are judgement, not measured.
+- An incident counts fully if the device was recorded during it, and less if only before or after. For a missed incident, a record in another area counts against the device; no record at all counts as unknown.
+- Records that share a phone (first 14 digits of the IMEI) or a SIM (IMSI) are joined. An identifier shared by more than 5 device codes is treated as copied or invalid.
+- The nearest tower of each operator within 3 km is always checked, because estimated coverage is often too small.
 - An officer can exclude a device with a verified reason to be there, such as a responder. Each exclusion needs a reason, is logged, can be reversed and always appears in the report.
 - Raw IMSI, IMEI and ICCID values are not written to the database. It keeps masked values and a keyed device code.
 - Each audit entry includes the hash of the entry before it. Before every agent step, CellTrace compares the stored files, imported records, incidents, exclusions, leads and saved results with that log. Any mismatch blocks the agent and marks the report.
@@ -61,20 +64,7 @@ The model can plan steps, choose the tool for a question and write the summary. 
 .venv/bin/python evaluate.py 20
 ```
 
-On 20 synthetic cases with 2,000 devices each, this is how often the planted device ranked first:
-
-| Method | All devices | Responder excluded by an officer |
-|---|---|---|
-| Simple rule: inactive first, then most incidents | **19** | 19 |
-| CellTrace score | 17 | 19 |
-| CellTrace score without the routine check | 16 | 18 |
-| CellTrace score without the inactivity check | 8 | 19 |
-
-**The score has not been shown to be better than a simple rule.** Equal scores are ordered by a random device code, so counts can move slightly between runs. Read the results with these limits:
-
-- The test is circular. The same author wrote the score and the synthetic offender, who always goes inactive.
-- Only about 4 devices per case were near two or more incidents (12 at most), so the ranking task was easy. With 10,000 devices, a 4-case check averaged about 9. A city would produce far more.
-- CellTrace does not recognise responders by itself.
+On 20 easy synthetic cases, where the offender always goes inactive, CellTrace and a simple rule (inactive first, then most incidents) both ranked the planted device first in all 20. This only shows that the code runs correctly. The same author wrote the cases and the score.
 
 ### Harder cases
 
@@ -82,28 +72,32 @@ On 20 synthetic cases with 2,000 devices each, this is how often the planted dev
 .venv/bin/python stress_test.py 30
 ```
 
-Each case adds innocent devices that stop being used, visit two or three incident areas by chance, or respond to every incident. About 20 devices per case were near two or more incidents. Results for 30 cases, before any change to the score, as *ranked first / in the top five*:
+Each case adds innocent devices that stop being used, change SIM, visit two or three incident areas by chance, or respond to every incident. About 23 devices per case were near two or more incidents.
 
-| Offender | Most incidents | Simple rule | CellTrace score | Chance |
+These are results for 30 cases (seeds 7000 to 7029), run once after the score was final, as *ranked first / in the top five / in the top ten*. The app shows ten leads by default. The simple rule uses the same joined records and towers.
+
+| Offender | Previous score | Simple rule | CellTrace score | Chance |
 |---|---|---|---|---|
-| Goes inactive (easy case) | 6 / 25 | 30 / 30 | 27 / 30 | 1.5 / 7.5 |
-| Stays active | 3 / 20 | 2 / 20 | 4 / 21 | 1.5 / 7.5 |
-| Lives near one incident | 6 / 22 | 5 / 22 | 0 / 13 | 1.5 / 7.5 |
-| Burner phone | 7 / 23 | 7 / 23 | 8 / 26 | 1.5 / 7.5 |
-| Stays active, one incident not recorded | 0 / 3 | 0 / 3 | 0 / 4 | 1.5 / 7.3 |
-| New SIM for each incident | 0 / 0 | 0 / 0 | 0 / 0 | not listed |
-| Phone left at home | 0 / 0 | 0 / 0 | 0 / 0 | not listed |
-| Records only near incident times | 5 / 19 | 5 / 19 | 5 / 24 | 1.5 / 7.5 |
+| Goes inactive (easy case) | 27 / 30 / 30 | 30 / 30 / 30 | 30 / 30 / 30 | 1 / 7 / 13 |
+| Stays active | 4 / 24 / 29 | 6 / 26 / 30 | 9 / 30 / 30 | 1 / 7 / 13 |
+| Lives near one incident | 0 / 9 / 24 | 6 / 25 / 30 | 0 / 30 / 30 | 1 / 7 / 13 |
+| Burner phone | 10 / 27 / 29 | 10 / 28 / 30 | 18 / 30 / 30 | 1 / 7 / 13 |
+| New SIM for each incident | 0 / 0 / 0 | 3 / 21 / 30 | 10 / 30 / 30 | 1 / 7 / 13 |
+| New phone for each incident, same SIM | 0 / 0 / 0 | 4 / 21 / 30 | 10 / 30 / 30 | 1 / 7 / 13 |
+| Records only near incident times | 5 / 25 / 27 | 4 / 23 / 30 | 7 / 30 / 30 | 1 / 7 / 13 |
+| Stays active, one incident not recorded | 0 / 1 / 8 | 0 / 0 / 7 | 0 / 0 / 15 | 1 / 7 / 13 |
+| New phone and new SIM each time | not listed | not listed | not listed | |
+| Phone left at home | not listed | not listed | not listed | |
 
 What this shows:
 
-- No method reliably ranks the offender first unless the phone goes inactive.
-- The score puts an offender who lives near an incident lower than a simple count does, because it treats presence there as routine.
-- A new SIM for each incident hides the offender completely.
-- When the phone was left at home, the list still held about 20 innocent devices. A lead list does not mean the offender is in it.
-- In a separate check, the tower nearest to an incident was outside its estimated coverage in 15 of 270 cases, so records there are missed.
+- CellTrace can produce a shortlist. It cannot be trusted to put the right device first.
+- If one of three incidents left no record, the result is about as good as chance.
+- If the phone was left at home, or both phone and SIM were changed, the list holds only innocent devices.
+- Much of the gain over the simple rule comes from one assumption: that responders appear only after an incident. The test cases were built that way. Without it, "stays active" drops from 9 / 30 / 30 to 6 / 29 / 30, and "lives near one incident" from 30 to 6 in the top five.
+- The amounts of innocent behaviour are guesses. A real city would add far more chance matches.
 
-The background amounts are guesses. Do not tune the score on seeds 1000 to 1029 and then report those results. Use new seeds with `--first-seed`.
+An earlier run on seeds 5000 to 5029 was discarded because the routine check miscounted days. Seeds 1000 to 1029, 2000 to 2019, 5000 to 5029 and 7000 to 7029 have now been seen, so use new seeds (`--first-seed`) to judge any further change.
 
 To let someone else design a case without seeing the score, create a population with no offender, ask them to add one, then score it:
 

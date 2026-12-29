@@ -102,6 +102,9 @@ class Device(Base):
     imsi: Mapped[str] = mapped_column(String(20))
     imei: Mapped[str] = mapped_column(String(20))
     iccid: Mapped[str] = mapped_column(String(24))
+    # Keyed codes for the handset (IMEI) and SIM (IMSI) alone, used to link records after a swap.
+    phone: Mapped[str] = mapped_column(String(20), default="")
+    sim: Mapped[str] = mapped_column(String(20), default="")
 
 
 class Signal(Base):
@@ -176,3 +179,7 @@ class Audit(Base):
 
 
 Base.metadata.create_all(engine)
+with engine.begin() as _c:  # databases made before linking existed
+    _have = {r[1] for r in _c.exec_driver_sql("PRAGMA table_info(devices)")}
+    for _name in {"phone", "sim"} - _have:
+        _c.exec_driver_sql(f"ALTER TABLE devices ADD COLUMN {_name} VARCHAR(20) NOT NULL DEFAULT ''")

@@ -70,8 +70,8 @@ const VIEWS = {
   },
   leads() {
     const P = [['coincidence', 'Near several incidents', '#257de0'], ['unusual', 'Unusual for this device', '#f47230'], ['silence', 'Went inactive', '#00b894']];
-    panel.innerHTML = `<div class="row"><h2 class="grow">Device leads for review</h2><a href="/cases/${S.case.id}/report" target="_blank">Report</a><a href="/cases/${S.case.id}/report?format=json">JSON</a><a href="/cases/${S.case.id}/report?format=csv">CSV</a></div>
-    <p class="dim">The score sets review order. It is not a probability of involvement and does not identify who held the device.</p>
+    panel.innerHTML = `<div class="row"><h2 class="grow">Shortlist for review</h2><a href="/cases/${S.case.id}/report" target="_blank">Report</a><a href="/cases/${S.case.id}/report?format=json">JSON</a><a href="/cases/${S.case.id}/report?format=csv">CSV</a></div>
+    <p class="dim">The person responsible may not be on this list. The score only sets review order. It is not a probability, and it does not identify who held the device.</p>
     ${S.ranking_stale ? '<p class="note"><b>Exclusions changed after this ranking.</b> Propose a new plan to update the leads and report summary.</p>' : ''}
     ${S.leads.length ? `<p><small>${P.map(p => `<i class="k" style="background:${p[2]}"></i>${p[1]}`).join(' ')}</small></p>` : '<p>No leads yet. Approve an investigation plan first.</p>'}
     ${S.leads.map(x => `<div class="card ${x.id === selected ? 'sel' : ''}"><div class="row"><span class="score">${x.score}</span><div class="grow"><b>${x.rank}. ${esc(x.device)}</b><br><small>IMSI ${esc(x.imsi)}, IMEI ${esc(x.imei)}<br>ICCID ${esc(x.iccid)}</small></div><span class="tag">${esc(x.status)}</span><button data-map="${x.id}">Show on map</button></div>

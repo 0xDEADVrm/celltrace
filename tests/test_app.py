@@ -284,3 +284,90 @@ def test_demo_record_change_can_be_undone(demo):
     for expected in (False, True):
         client.post(f"/api/evidence/{ev}/simulate-tampering?target=record")
         assert client.post(f"/api/cases/{demo}/verify").json()["ok"] is expected
+
+
+def small_case(devices, towers=("3,80.200,13.000", "4,80.300,13.100")):
+    """Two incidents, one tower at each, and the given device rows."""
+    case = client.post("/api/cases", json={"title": "Linking", "officer": "Insp A", "auth_ref": "REF-2"}).json()["id"]
+    head = "radio,mcc,net,area,cell,lon,lat,range\n"
+    files = {"towers": head + "".join(f"LTE,1,1,2,{t},500\n" for t in towers),
+             "devices": "imsi,imei,iccid,timestamp,cell_id,event\n" + "\n".join(devices) + "\n"}
+    for kind, body in files.items():
+        r = client.post(f"/api/cases/{case}/evidence", data={"kind": kind, "source": "test", "synthetic": "true"},
+                        files={"file": ("x.csv", body)})
+        assert r.status_code == 200, r.text
+    for label, lat, lon, start in (("One", 13.0, 80.2, 1767268800), ("Two", 13.1, 80.3, 1767441600)):
+        client.post(f"/api/cases/{case}/incidents", json={"label": label, "lat": lat, "lon": lon, "start": start,
+                                                          "end": start + 1800})
+    return case
+
+
+ONE, TWO = "2026-01-01T17:40:00+05:30,1-1-2-3,call", "2026-01-03T17:40:00+05:30,1-1-2-4,call"
+IMEI = "35209900176148"
+
+
+@pytest.mark.parametrize("rows,found", [
+    ([f"001010000000001,{IMEI}1,1,{ONE}", f"001010000000002,{IMEI}0,2,{TWO}"], 1),  # new SIM, same phone
+    ([f"001010000000001,{IMEI}1,1,{ONE}", f"001010000000001,352099001761999,1,{TWO}"], 1),  # new phone, same SIM
+    ([f"001010000000001,{IMEI}1,1,{ONE}", f"001010000000002,352099001761999,2,{TWO}"], 0),  # nothing shared
+    ([f"001010000000001,000000000000000,1,{ONE}", f"001010000000002,000000000000000,2,{TWO}"], 0),  # invalid IMEI
+    ([f"00101000000000{n},{IMEI}1,1,{ONE if n < 4 else TWO}" for n in range(1, 8)], 0),  # copied IMEI
+])
+def test_linking_after_a_swap(rows, found):
+    case = small_case(rows)
+    investigate(case)
+    leads = view(case)["leads"]
+    assert len(leads) == found
+    if found:
+        assert "Joined from 2 device codes" in " ".join(leads[0]["reasons"])
+        assert "can be copied" in " ".join(leads[0]["counter"])
+        codes = [w.strip(",") for w in leads[0]["reasons"][1].split() if w.startswith("DEV-")]
+        body = {"category": "police", "reason": "Matched to the duty roster"}
+        r = client.post(f"/api/cases/{case}/exclusions", json=body | {"device": codes[1]})
+        assert r.status_code == 409 and codes[0] in r.json()["detail"]
+        assert client.post(f"/api/cases/{case}/exclusions", json=body | {"device": codes[0]}).status_code == 200
+        assert not view(case)["leads"] and client.post(f"/api/cases/{case}/verify").json()["ok"]
+
+
+def test_missing_days_are_not_reported_as_absence():
+    case = small_case([f"001010000000001,{IMEI}1,1,{ONE}", f"001010000000001,{IMEI}1,1,{TWO}"])
+    investigate(case)
+    lead = view(case)["leads"][0]
+    assert lead["parts"]["unusual"] == 0 and "too few to judge" in " ".join(lead["counter"])
+
+
+def test_nearest_tower_counts_even_if_its_range_is_too_short():
+    row = [f"001010000000001,{IMEI}1,1,{ONE}", f"001010000000001,{IMEI}1,1,{TWO}"]
+    case = small_case(row, towers=("3,80.200,13.015", "4,80.300,13.100"))  # 1.7 km away, range 500 m
+    investigate(case)
+    assert len(view(case)["leads"]) == 1
+
+
+def test_record_elsewhere_during_an_incident_counts_against_a_lead(demo):
+    investigate(demo)
+    text = " ".join(" ".join(x["counter"]) for x in view(demo)["leads"])
+    assert "no record anywhere at that time" in text or "recorded in a different area" in text
+    assert "may not be on it" in next(s for s in steps(demo) if s["tool"] == "rank_leads")["result"]["summary"]
+
+
+def test_routine_check_counts_real_days(demo):
+    """Compare with a plain Python count over the same records."""
+    from app import scoring
+    from app.db import Event
+    with Session() as db:
+        towers = scoring.incident_towers(db, demo, 300)
+        near = scoring.co_located(db, demo, towers, 30)
+        got = scoring.baseline(db, demo, towers, near, 30)
+        events = db.query(Event.device, Event.tower_id, Event.ts).filter(Event.case_id == demo).all()
+        main = scoring.main_codes(near["linked"])
+        assert got
+        for i in scoring.incidents(db, demo):
+            a, b = i.start - 1800, i.end + 1800
+            windows = {k: [e for e in events if a + k * 86400 <= e.ts <= b + k * 86400] for k in range(-20, 21)}
+            days = [k for k, rows in windows.items() if k and rows and len(rows) >= .2 * len(windows[0])]
+            assert 5 <= len(days) <= 13
+            for d, result in got.items():
+                if str(i.id) in result:
+                    seen = sum(any(main.get(e.device, e.device) == d and e.tower_id in towers[str(i.id)]
+                                   for e in windows[k]) for k in days)
+                    assert result[str(i.id)] == {"other_days_present": seen, "days_compared": len(days)}

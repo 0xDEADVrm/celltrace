@@ -77,7 +77,7 @@ def generate(seed=7, devices=2000, days=14):
     for d in range(devices):
         role = roles[d] if d < len(roles) else "ordinary"
         net = 1 + rnd.randrange(3)
-        ident = (f"0010{net}{rnd.randrange(10**10):010d}", f"0010170{rnd.randrange(10**8):08d}",
+        ident = (f"0010{net}{rnd.randrange(10**10):010d}", f"001017{rnd.randrange(10**8):08d}0",
                  f"8900{net}{rnd.randrange(10**14):014d}")
         if role != "ordinary":
             truth[role] = truth.get(role, []) + [ident]

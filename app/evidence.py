@@ -66,6 +66,16 @@ def _key():
     return path.read_bytes()
 
 
+def _code(prefix, text):
+    return prefix + hmac.new(_key(), text.encode(), hashlib.sha256).hexdigest()[:10].upper()
+
+
+def phone_code(imei):
+    """The first 14 digits identify a handset; the last is a check digit that some records zero out."""
+    digits = imei.strip()[:14]
+    return _code("PH-", digits) if len(digits) == 14 and digits.isdigit() and len(set(digits)) > 1 else ""
+
+
 def mask(value):
     value = value.strip()
     if len(value) < 10:
@@ -105,7 +115,7 @@ def records_hash(db, ev_id, kind):
 
 
 def devices_hash(db, case_id):
-    return _rows_hash(db.execute(select(Device.token, Device.imsi, Device.imei, Device.iccid).where(
+    return _rows_hash(db.execute(select(Device.token, Device.imsi, Device.imei, Device.iccid, Device.phone, Device.sim).where(
         Device.case_id == case_id).order_by(Device.id)))
 
 
@@ -276,7 +286,8 @@ def _devices(db, case_id, ev_id, reader):
                 if tokens[ident] not in known:
                     known.add(tokens[ident])
                     devices.append(dict(case_id=case_id, token=tokens[ident], imsi=mask(imsi)[:20],
-                                        imei=mask(imei)[:20], iccid=mask(iccid)[:24]))
+                                        imei=mask(imei)[:20], iccid=mask(iccid)[:24],
+                                        phone=phone_code(imei), sim=_code("SIM-", imsi)))
             rows.append(row | {"device": tokens[ident]})
         except (ValueError, KeyError, TypeError, AttributeError):
             skipped += 1

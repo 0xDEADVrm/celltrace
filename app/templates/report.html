@@ -18,8 +18,8 @@ code{font-size:11px;word-break:break-all}.banner{border:2px solid #191919;paddin
 {% else %}<p>No approved draft is available for the current leads.</p>{% endif %}
 <h2>Incidents</h2><table><tr><th>Incident<th>Time<th>Location</tr>
 {% for i in incidents %}<tr><td>{{ i.label }}<td>{{ i.start|ist }} to {{ i.end|ist }}<td>{{ i.lat }}, {{ i.lon }}</tr>{% endfor %}</table>
-<h2>Device leads for review</h2>
-<p>The score is a triage priority from 0 to 100. It is not a probability of involvement, and it does not identify who held a device.</p>
+<h2>Shortlist for review</h2>
+<p>The person responsible may not be on this list. The score is a triage priority from 0 to 100. It is not a probability of involvement, and it does not identify who held a device.</p>
 {% for x in leads %}<article><b>{{ x.rank }}. {{ x.device }}</b>, score {{ x.score }}, officer decision: <b>{{ x.status }}</b>{% if x.note %} ({{ x.note }}){% endif %}
 <table><tr><th style="width:50%">Reasons<th>Points against</tr><tr><td>{% for r in x.reasons %}{{ r }}.<br>{% endfor %}<td>{% for r in x.counter %}{{ r }}.<br>{% endfor %}</tr></table>
 <small>Sources: {% for s in x.sources %}{{ s.ref }} ({{ s.time }}, cell {{ s.cell_id }}){{ "; " if not loop.last }}{% else %}not linked{% endfor %}</small></article>

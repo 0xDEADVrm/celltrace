@@ -32,9 +32,9 @@ def test_scenarios_plant_what_they_describe(world, scenario):
     after = [t for t in times if t > incs[-1].end + 86400]
     everyone = db.scalars(select(Event.ts).where(Event.case_id == world.case.id)).all()
     save.rollback()
-    assert hits == {"two_of_three": 2, "sim_swap": 1, "phone_at_home": 0}.get(scenario, 3)
+    assert hits == {"two_of_three": 2, "sim_swap": 1, "phone_swap": 1, "both_swapped": 1, "phone_at_home": 0}.get(scenario, 3)
     assert bool(after) == (scenario not in ("goes_inactive", "burner", "tower_dump"))
-    assert len(devices) == (3 if scenario == "sim_swap" else 1)
+    assert len(devices) == (3 if "swap" in scenario else 1)
     if scenario == "burner":
         assert len(times) == 9
     if scenario == "tower_dump":

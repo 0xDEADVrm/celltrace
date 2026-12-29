@@ -20,9 +20,9 @@ from pathlib import Path
 
 from evaluate import token  # sets a temporary data folder first
 from app import scoring, synth
-from app.db import Case, Event, Incident, Session, Tower
+from app.db import Case, Device, Event, Incident, Session, Tower
 from app.evidence import ingest
-from sqlalchemy import delete, func, insert, or_, select
+from sqlalchemy import delete, func, insert, or_, select, update
 
 SCENARIOS = {
     "goes_inactive": "Regular phone, stops after the last incident (the easy case)",
@@ -30,12 +30,15 @@ SCENARIOS = {
     "lives_nearby": "Regular phone, lives at one incident location and stays active",
     "burner": "Phone used only around the incidents",
     "two_of_three": "Stays active, and one incident left no record",
-    "sim_swap": "New SIM for each incident, so CellTrace sees three devices",
+    "sim_swap": "Same phone with a new SIM for each incident",
+    "phone_swap": "Same SIM in a new phone for each incident",
+    "both_swapped": "New phone and new SIM for each incident (nothing to link)",
     "phone_at_home": "Leaves the phone at home (nothing to find)",
     "tower_dump": "Stays active, but only records within 2 hours of incidents were supplied",
 }
 METHODS = ("most incidents", "simple rule", "CellTrace score")
-BACKGROUND = {"stopped_share": .03, "extra_responders": 2, "chance_at_two": 15, "chance_at_three": 2}
+BACKGROUND = {"stopped_share": .03, "extra_responders": 2, "chance_at_two": 15, "chance_at_three": 2,
+              "sim_changed_share": .03}
 HOUR = 3600
 
 
@@ -68,6 +71,10 @@ class World:
         if rows:
             self.db.execute(insert(Event), rows)
 
+    def identify(self, device, phone, sim):
+        self.db.execute(insert(Device), [dict(case_id=self.case.id, token=device, imsi="", imei="", iccid="",
+                                              phone=phone, sim=sim)])
+
     def life(self, home, stop=None):
         work, out = self.place(), []
         for day in range((self.hi - self.day0) // 86400 + 1):
@@ -94,6 +101,11 @@ def add_background(w):
         w.db.execute(delete(Event).where(Event.case_id == w.case.id, Event.device == d,
                                          Event.ts > w.rnd.randrange(w.lo + 86400, w.hi)))
     rest = iter(ordinary[stopped:])
+    for _ in range(int(len(ordinary) * BACKGROUND["sim_changed_share"])):  # innocent people change SIMs too
+        old, new = next(rest), new_token(w.rnd)
+        w.identify(new, w.db.scalar(select(Device.phone).where(Device.case_id == w.case.id, Device.token == old)), new)
+        w.db.execute(update(Event).where(Event.case_id == w.case.id, Event.device == old,
+                                         Event.ts > w.rnd.randrange(w.lo + 86400, w.hi)).values(device=new))
     for _ in range(BACKGROUND["chance_at_two"]):
         d = next(rest)
         w.add(d, w.rnd.randint(1, 3), [v for i in w.rnd.sample(w.incidents, 2) for v in w.at(i, 1)])
@@ -115,8 +127,10 @@ def add_offender(w, scenario):
     elif scenario == "burner":
         near = [(i.start - rnd.randrange(600, 5400), w.place()) for i in incs]
         w.add(dev, net, crimes + near)
-    elif scenario == "sim_swap":
+    elif scenario in ("sim_swap", "phone_swap", "both_swapped"):
         devices = [new_token(rnd) for _ in incs]
+        for d in devices:
+            w.identify(d, dev if scenario == "sim_swap" else d, dev if scenario == "phone_swap" else d)
         usual = w.without_incidents(w.life(home))
         for n, i in enumerate(incs):
             a, b = (incs[n - 1].end if n else w.lo), (i.end + HOUR if n < 2 else w.hi)
@@ -135,15 +149,16 @@ def add_offender(w, scenario):
 
 def rankings(db, case_id):
     towers = scoring.incident_towers(db, case_id, 300)
-    found = scoring.co_located(db, case_id, towers, 30)["candidates"]
+    near = scoring.co_located(db, case_id, towers, 30)
+    found = near["candidates"]
     if not found:
         return 0, [[], [], []]
-    quiet = scoring.silence(db, case_id, found)
-    base = scoring.baseline(db, case_id, towers, found, 30)
+    quiet = scoring.silence(db, case_id, near)
+    base = scoring.baseline(db, case_id, towers, near, 30)
     return len(found), [
         sorted(found, key=lambda d: (-len(found[d]), d)),
         sorted(found, key=lambda d: (not quiet[d]["silent"], -len(found[d]), d)),
-        [x["device"] for x in scoring.rank(db, case_id, found, base, quiet, len(found))]]
+        [x["device"] for x in scoring.rank(db, case_id, near, base, quiet, len(found))]]
 
 
 def best_rank(order, devices):
@@ -182,15 +197,16 @@ def run(job):
 
 def report(results):
     n = len(results)
-    print(f"{'Offender':15}{'devices near 2+':>16}{'offender in list':>18}   first / top five of {n} cases")
+    print(f"{'Offender':15}{'devices near 2+':>16}{'offender in list':>18}   first / top five / top ten of {n} cases")
     print(f"{'':15}{'incidents, mean':>16}{'':>18}   " + "".join(f"{m:>18}" for m in METHODS + ("chance",)))
     for s in SCENARIOS:
         rows = [r[s] for r in results]
         listed = sum(r[1][0] is not None for r in rows)
         cells = [f"{sum(r[1][i] == 1 for r in rows)} / {sum((r[1][i] or 99) <= 5 for r in rows)}"
+                 f" / {sum((r[1][i] or 99) <= 10 for r in rows)}"
                  for i in range(len(METHODS))]
-        luck = [(1 / r[0], min(1, 5 / r[0])) for r in rows if r[1][0] is not None]
-        cells.append(f"{sum(a for a, _ in luck):.1f} / {sum(b for _, b in luck):.1f}")
+        luck = [[min(1, k / r[0]) for k in (1, 5, 10)] for r in rows if r[1][0] is not None]
+        cells.append(" / ".join(f"{sum(x[k] for x in luck):.0f}" for k in range(3)))
         print(f"{s:15}{sum(r[0] for r in rows) / n:>16.1f}{f'{listed}/{n}':>18}   " + "".join(f"{c:>18}" for c in cells))
 
 
