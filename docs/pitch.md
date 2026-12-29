@@ -30,6 +30,9 @@ If time is short, skip step 4. If anything fails, go to the screenshot slides an
 
 ## Likely questions
 
+**What is unique about it?**
+Finding phones near several crimes is not new. Our focus is the shortlist: every lead shows the case for and against it, with its source rows. Do not say "first" or "only", because we have not compared CellTrace with the tools police already use.
+
 **What makes it agentic?**
 The agent plans steps, picks tools, runs them after approval, links evidence, drafts the report and answers questions. By default the planning uses rules. A local language model can plan, route questions and write the summary. *Before the event, test this with a real model and update this answer.*
 

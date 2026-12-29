@@ -2,6 +2,8 @@
 
 Agentic AI for cell tower intelligence and digital forensics. This is a hackathon prototype. Use synthetic or public data only.
 
+See the [abstract](docs/abstract.md), the [pitch slides](docs/CellTrace-pitch.pptx) and the [pitch and demo guide](docs/pitch.md).
+
 ## Run
 
 ```bash
