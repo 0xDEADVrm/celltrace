@@ -119,7 +119,9 @@ def current_user(request: Request, db=Depends(get_db)):
     if not row:
         raise HTTPException(401, "Sign in first")
     login, user = row
-    if ts - login.last_seen > 60:
+    # The Live tab refreshes by itself, so that must not keep an unattended browser signed in.
+    polling = request.method == "GET" and request.url.path.endswith("/live")
+    if ts - login.last_seen > 60 and not polling:
         login.last_seen = ts
         db.commit()
     return user

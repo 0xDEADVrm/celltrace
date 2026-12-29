@@ -25,7 +25,7 @@ async function act(fn, msg) {
 
 // ---- map ----
 const map = L.map('map', {preferCanvas: true}).setView([13.06, 80.23], 11);
-const layers = {towers: L.layerGroup().addTo(map), hits: L.layerGroup().addTo(map), incidents: L.layerGroup().addTo(map)};
+const layers = {towers: L.layerGroup().addTo(map), hits: L.layerGroup().addTo(map), incidents: L.layerGroup().addTo(map), live: L.layerGroup().addTo(map)};
 const tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'});
 map.attributionControl.setPrefix('Leaflet');
 L.control.scale({imperial: false, position: 'topright'}).addTo(map);
@@ -33,7 +33,7 @@ $('#tiles').onchange = e => e.target.checked ? tiles.addTo(map) : tiles.remove()
 const freq = f => f.known ? `${esc(f.band)}, downlink ${f.downlink_mhz} MHz, uplink ${f.uplink_mhz} MHz (${f.duplex})` : `Band unknown: ${esc(f.note)}`;
 
 function drawMap(fit) {
-  Object.values(layers).forEach(l => l.clearLayers());
+  ['towers', 'hits', 'incidents'].forEach(k => layers[k].clearLayers());
   towers.forEach(t => L.circleMarker([t.lat, t.lon], {radius: 4, weight: 1, color: '#fff', fillColor: '#7b828a', fillOpacity: .9})
     .bindPopup(`<b>${esc(t.cell_id)}</b><br>${esc(t.operator)}, ${esc(t.radio)}<br>${freq(t.frequency)}<br>Estimated range ${t.range_m} m<br>Source: ${esc(t.source)}`).addTo(layers.towers));
   S.incidents.forEach(i => L.circleMarker([i.lat, i.lon], {radius: 9, weight: 2, color: '#fff', fillColor: '#b3261e', fillOpacity: 1})
@@ -138,6 +138,7 @@ const VIEWS = {
     $('#hf').onsubmit = e => { e.preventDefault(); const q = new URLSearchParams(); new FormData(e.target).forEach((v, k) => v && q.set(k, k === 'start' || k === 'end' ? Date.parse(v + ':00+05:30') / 1000 : v));
       act(async () => { const r = await api(`/api/cases/${S.case.id}/history?${q}`); $('#hres').innerHTML = `<p>${num(r.total)} matches${r.total > r.rows.length ? `, showing the first ${r.rows.length}` : ''}</p><table><tr><th>Time<th>Device<th>Event<th>Cell<th>Source</tr>${r.rows.map(x => `<tr><td>${esc(x.time)}<td>${esc(x.device)}<td>${esc(x.event)}<td>${esc(x.cell_id)}<br><small>${esc(x.operator)}, ${esc(x.radio)}</small><td>${esc(x.ref)}</tr>`).join('')}</table>`; }); };
   },
+  live: () => pollLive(true),
   async audit() {
     const id = S.case.id, r = await api(`/api/cases/${id}/audit`);
     if (tab !== 'audit' || S.case.id !== id) return;
@@ -145,6 +146,62 @@ const VIEWS = {
     <table><tr><th>Time<th>Who<th>Action<th>Detail</tr>${r.entries.map(a => `<tr><td>${esc(a.time)}<td>${esc(a.actor)}<td>${esc(a.action)}<td><details><summary>Show</summary><code>${esc(JSON.stringify(a.detail))}<br>Hash ${esc(a.hash)}</code></details></tr>`).join('')}</table>`;
   }
 };
+// ---- live phones ----
+let liveTimer = null, liveSeen = 0, liveFit = null;
+async function pollLive(first) {
+  clearTimeout(liveTimer);
+  if (tab !== 'live' || !S) return;
+  const id = S.case.id;
+  try {
+    const d = await api(`/api/cases/${id}/live`);
+    if (tab !== 'live' || S.case.id !== id) return;
+    drawLive(d); livePanel(d);
+    if (!first && d.phones.length > liveSeen && $('#dlg').open && $('#dlg .qr')) { $('#dlg').close(); toast('Phone connected'); }
+    liveSeen = d.phones.length;
+  } catch (e) { if (first) throw e; }
+  if ($('#login').hidden) liveTimer = setTimeout(pollLive, 2000);
+}
+function drawLive(d) {
+  layers.live.clearLayers();
+  d.phones.filter(p => p.last && !p.stopped).forEach(p => {
+    const here = p.last.lat != null && [p.last.lat, p.last.lon], tip = `${esc(p.name)}${p.simulated ? ' (simulated)' : ''}`;
+    if (p.tower) {
+      const area = L.circle([p.tower.lat, p.tower.lon], {radius: p.tower.range_m, weight: 2, dashArray: '5 5', color: '#00701a', fillOpacity: .06}).addTo(layers.live);
+      if (!here) area.bindTooltip(`${tip}: connected to this tower`, {permanent: true, direction: 'bottom', offset: [0, 8]});
+    }
+    if (p.trail.length > 1) L.polyline(p.trail, {color: '#00701a', weight: 3, opacity: .6}).addTo(layers.live);
+    if (here) L.circleMarker(here, {radius: 8, weight: 2, color: '#fff', fillColor: '#00701a', fillOpacity: 1}).bindTooltip(tip, {permanent: true, direction: 'top', offset: [0, -8]}).addTo(layers.live);
+    const at = here || (p.tower && [p.tower.lat, p.tower.lon]), key = `${d.session.id}-${p.number}`;
+    if (at && liveFit !== key && d.phones.length === 1) { liveFit = key; map.setView(at, 14); }
+  });
+}
+function livePanel(d) {
+  const s = d.session, on = s?.running, mine = officer(), left = on ? `${Math.floor(s.left / 60)} min ${s.left % 60} s left` : '';
+  const html = `<div class="row"><h2 class="grow">Live phones</h2>${on ? `<span class="tag">${left}</span>` : ''}</div>
+  <p class="dim">Only for phones whose owners agree on the phone itself. Live readings stay out of the evidence, the ranking and the report.</p>
+  ${d.receiver ? '' : `<p class="note"><b>The phone receiver is not running.</b> In a second terminal, run <code>python -m app.receiver</code>. The phone and this computer must be on the same Wi-Fi or hotspot.</p>`}
+  ${mine ? `<div class="row">${on ? `<button class="main" id="linv" ${d.receiver ? '' : 'disabled'}>Add a phone</button><button id="lstop">Stop session</button>` : `<button class="main" id="lstart">Start live session</button>${s ? '<button id="ldel">Delete readings now</button>' : ''}`}</div>` : ''}
+  ${s && !on ? `<p>This session has ended. Its names and readings are deleted after ${when(s.deletes)}, the next time CellTrace runs.</p>` : ''}
+  ${d.phones.map(p => { const x = p.last, quiet = on && !p.stopped && p.age > 20;
+    return `<div class="card"><div class="row"><b class="grow">${p.number}. ${esc(p.name)}</b>${p.simulated ? '<span class="tag">Simulated</span>' : ''}<span class="${quiet ? 'bad' : p.stopped || !on ? 'dim' : 'ok'}">${p.stopped ? 'Stopped by owner' : !on ? 'Ended' : quiet ? `No reading for ${p.age} s` : `✓ Live, ${p.age} s ago`}</span></div>
+    ${x ? `<p>${x.cell_id ? `Tower ${esc(x.cell_id)}, ${esc(x.radio)}${p.tower ? `, ${esc(p.tower.operator)}` : ''}` : 'No tower reading'}<br>${[['rsrp', 'RSRP', 'dBm'], ['rsrq', 'RSRQ', 'dB'], ['sinr', 'SINR', 'dB']].filter(k => x[k[0]] != null).map(k => `${k[1]} ${x[k[0]]} ${k[2]}`).join(', ') || (x.dbm != null ? `Signal ${x.dbm} dBm` : 'Signal not reported')}</p>
+    ${x.cell_id && !p.tower ? '<p class="dim">This tower is not in the case\'s tower file, so it cannot be placed on the map.</p>' : ''}
+    <small>${num(p.readings)} readings. ${p.shares_location ? 'Location shared.' : 'Location not shared.'}${p.checked ? ` Inside the tower's estimated coverage in ${p.inside} of ${p.checked} readings with a location.` : ''}</small>` : `<p class="dim">${p.stopped ? 'No readings kept.' : 'Waiting for the first reading.'}</p>`}</div>`; }).join('') || (on ? '<p>No phones yet.</p>' : '')}`;
+  if (panel.dataset.live === html && $('#livebox')) return;
+  const y = panel.scrollTop, focus = document.activeElement?.id;
+  panel.innerHTML = `<div id="livebox">${html}</div>`; panel.dataset.live = html; panel.scrollTop = y;
+  if (focus?.startsWith('l') && $('#' + focus)) $('#' + focus).focus();
+  const url = `/api/cases/${S.case.id}/live/`, on_ = (id, fn) => { if ($(id)) $(id).onclick = fn; };
+  on_('#lstart', () => dialog('Start live session', '<label>Length in minutes (5 to 240)<input name="minutes" type="number" min="5" max="240" value="60" required></label><p class="dim">Each phone\'s owner sees what is shared and must agree on their own phone.</p>', f => api(url + 'start', {minutes: +f.get('minutes')})));
+  on_('#lstop', () => act(async () => { await api(url + 'stop', {}); await pollLive(); }, 'Session stopped'));
+  on_('#ldel', () => act(async () => { await api(url + 'delete', {}); layers.live.clearLayers(); await pollLive(); }, 'Readings deleted'));
+  on_('#linv', () => act(async () => {
+    const r = await api(url + 'invite', {}), g = $('#dlg');
+    g.innerHTML = `<h2>Add phone ${r.phone}</h2><p>On the Android phone, scan this, copy the text and paste it into Termux. It works once, for ${r.minutes} minutes.</p><div class="qr">${r.qr}</div><code id="cmd">${esc(r.command)}</code><p class="dim">First time only, in Termux: <code>pkg install python termux-api</code></p><div class="row"><button id="cpy">Copy command</button><button id="cls">Close</button></div>`;
+    $('#cls').onclick = () => g.close(); $('#cpy').onclick = () => navigator.clipboard.writeText(r.command).then(() => toast('Copied'));
+    g.showModal();
+  }));
+}
 function chart(id, type, labels, data, label) {
   const line = type === 'line';
   charts.push(new Chart($('#' + id), {type, data: {labels, datasets: [{label, data, borderColor: '#257de0', backgroundColor: '#257de0', borderWidth: line ? 2 : 0, pointRadius: 0, pointHoverRadius: 5, borderRadius: 4, maxBarThickness: 36}]},
@@ -152,7 +209,7 @@ function chart(id, type, labels, data, label) {
       scales: {x: {grid: {display: false}, ticks: {maxTicksLimit: line ? 5 : 20, maxRotation: 0, color: '#5f6368'}}, y: {beginAtZero: !line, grid: {color: '#eceef1'}, ticks: {maxTicksLimit: 5, precision: line ? undefined : 0, color: '#5f6368'}}}}}));
 }
 function show(t) {
-  tab = t; charts.forEach(c => c.destroy()); charts = [];
+  tab = t; if (t !== 'live') layers.live.clearLayers(); charts.forEach(c => c.destroy()); charts = [];
   document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-selected', b.dataset.t === t));
   if (!S) { panel.innerHTML = '<h2>No case open</h2><p>' + (officer() ? 'Load the demo case to try CellTrace with synthetic data, or create a new case.' : 'Cases appear here when an officer creates them.') + '</p>'; return; }
   Promise.resolve(VIEWS[t]()).catch(e => toast(e.message));
@@ -183,6 +240,7 @@ async function refresh(id) {
     if (!S.leads.some(x => x.id === selected)) selected = S.leads[0]?.id ?? null;
     const fake = S.evidence.some(e => e.synthetic);
     $('#banner').hidden = !fake; $('#banner').textContent = 'Synthetic data. These are demonstration records, not real people or devices.';
+    if (changed) { layers.live.clearLayers(); liveFit = null; liveSeen = 0; }
     drawMap(changed);
   }
   const y = panel.scrollTop; show(tab); panel.scrollTop = changed ? 0 : y;
