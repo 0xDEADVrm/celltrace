@@ -65,7 +65,15 @@ The default planner is rule-based. With [Ollama](https://ollama.com) running:
 CELLTRACE_LLM=ollama CELLTRACE_LLM_MODEL=llama3.1:8b .venv/bin/uvicorn app.main:app --port 8000
 ```
 
-The model can plan steps, choose the tool for a question and write the summary. Its output is validated, and CellTrace falls back to the rules if a check fails. This path has only been tested with stubbed replies, not a real model.
+The model plans the steps and settings, chooses the tool for a question, and picks the key points for the report. It only chooses from fixed options, and none of its own sentences are shown. In early tests with a real model, its free-text summaries read well but contained false statements. If an answer is not usable, CellTrace uses its rules and says so beside the run.
+
+Check your model before a demo:
+
+```bash
+CELLTRACE_LLM=ollama CELLTRACE_LLM_MODEL=llama3.1:8b .venv/bin/python -m app.check_llm
+```
+
+Tested on 29 December 2026 with Llama 3.1 8B (Q4) on 4 processor cores without a graphics card: 12 of 12 checks passed. A plan took 37 to 51 seconds, a report 31 to 33 and a question about 4. In these tests the model always chose the same seven steps as the rules.
 
 ## Evidence formats (CSV)
 
