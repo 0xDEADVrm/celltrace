@@ -1,0 +1,63 @@
+# Pitch and demo guide
+
+This assumes about 5 minutes. Check the organisers' time limit first.
+
+## Timing
+
+| Time | Slide | What to do |
+|---|---|---|
+| 0:00 | Cover | Introduce the team |
+| 0:15 | Problem | Explain why location evidence is slow and risky |
+| 0:50 | Workflow | Point out the two officer steps |
+| 1:20 | Live demo | Follow the steps below |
+| 3:40 | Results | Give the numbers and say they are synthetic |
+| 4:20 | Next steps | Finish with the ask |
+
+## Live demo
+
+Before you go on: start the app, load the demo case, and keep the slides open as a backup.
+
+1. Show the synthetic data banner and the map.
+2. Propose a plan. Read one step aloud, then approve all seven.
+3. Open **Leads**. Read one reason and one point against from the first lead.
+4. Exclude the second lead as a police device: "Matched to the duty roster".
+5. Open **Evidence**, alter the device file and check integrity.
+6. Propose a new plan and try to approve step 1. CellTrace blocks it.
+7. Restore the file.
+
+If time is short, skip step 4. If anything fails, go to the screenshot slides and keep talking.
+
+## Likely questions
+
+**What makes it agentic?**
+The agent plans steps, picks tools, runs them after approval, links evidence, drafts the report and answers questions. By default the planning uses rules. A local language model can plan, route questions and write the summary. *Before the event, test this with a real model and update this answer.*
+
+**Why not let the language model score devices?**
+An officer must be able to explain and repeat a score. Fixed rules give the same result each time.
+
+**Could this accuse an innocent person?**
+A score is only a review order. Each lead shows points against, and a phone does not prove who held it. In our tests, a responder reached the top five in every case until an officer excluded that device.
+
+**How accurate is it on real data?**
+We do not know. We tested only on data we generated. The next step is authorised, anonymised records from closed cases.
+
+**What stops an officer from hiding a suspect's phone with an exclusion?**
+The reason, name and time are logged and appear in every report. One officer can still do it alone, so real use needs a second approval.
+
+**Would the report be accepted in court?**
+We do not claim that. It gives hashes, sources and an audit log to support the process. Legal certification and admissibility need expert review.
+
+**Can the audit log be faked?**
+Edits to entries are detected. Someone with full control of the machine could rebuild the whole log or remove its newest entries, so the latest hash should be stored elsewhere, for example with each exported report.
+
+**How precise are the locations?**
+A tower record shows an area, often hundreds of metres or more across. The map shows estimated coverage, not an exact point.
+
+**How do you know each tower's frequency?**
+We calculate it from the channel number. OpenCellID does not supply that number, so CellTrace shows "band unknown" unless a survey provides it.
+
+**How do you protect privacy?**
+The database keeps masked identifiers and a keyed device code. The original evidence files still contain full identifiers and are not encrypted yet, so the prototype must not hold real records.
+
+**What if a suspect changes SIM or phone?**
+CellTrace treats each SIM and phone pair as one device, so a change creates a new one. Linking changed SIMs or phones is future work.
