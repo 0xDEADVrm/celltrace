@@ -10,7 +10,7 @@ code{font-size:11px;word-break:break-all}.banner{border:2px solid #191919;paddin
 <h1>{{ case.title }}</h1>
 <p>Officer: {{ case.officer }}<br>Authorisation reference: {{ case.auth_ref }}<br>Generated: {{ generated|ist }}</p>
 {% if synthetic %}<div class="banner">SYNTHETIC DATA. This report contains demonstration records, not real people or devices.</div>{% endif %}
-{% if not integrity_ok %}<div class="banner bad">INTEGRITY FAILURE. At least one evidence file has changed since collection. Do not rely on this report.</div>{% endif %}
+{% if not integrity_ok %}<div class="banner bad">INTEGRITY FAILURE. Do not rely on this report. {{ integrity_problems|join('. ') }}.</div>{% endif %}
 {% if not audit_chain.ok %}<div class="banner bad">AUDIT LOG FAILURE. The log was altered at entry {{ audit_chain.broken_at }}.</div>{% endif %}
 {% if ranking_stale %}<div class="banner">Exclusions changed after this ranking. Propose a new plan to update the leads and summary.</div>{% endif %}
 <h2>Summary</h2>
@@ -29,6 +29,6 @@ code{font-size:11px;word-break:break-all}.banner{border:2px solid #191919;paddin
 {% for x in exclusions %}<tr><td>{{ x.device }}<td>{{ x.category|capitalize }}: {{ x.reason }}<td>{{ x.created_by }}, {{ x.created|ist }}<td>{% if x.restored %}{{ x.restored|ist }}: {{ x.restore_reason }}{% else %}No{% endif %}</tr>{% endfor %}</table>
 {% else %}<p>None.</p>{% endif %}
 <h2>Evidence and integrity</h2><table><tr><th>ID<th>File and source<th>SHA-256 at collection<th>Now</tr>
-{% for e in evidence %}<tr><td>E{{ e.id }}<td>{{ e.filename }}<br>{{ e.source }}<br>{{ e.uploaded|ist }}<td><code>{{ e.expected }}</code><td>{{ "Match" if e.ok else "CHANGED" }}</tr>{% endfor %}</table>
+{% for e in evidence %}<tr><td>E{{ e.id }}<td>{{ e.filename }}<br>{{ e.source }}<br>{{ e.uploaded|ist }}<td><code>{{ e.expected }}</code><td>File: {{ "match" if e.file_ok else "CHANGED" }}<br>Records: {{ "match" if e.records_ok else "CHANGED" }}</tr>{% endfor %}</table>
 <h2>Audit</h2><p>{{ audit_chain.entries }} linked entries. Latest entry hash:<br><code>{{ audit_head }}</code></p>
 <h2>Limits</h2><p>Tower positions may be crowd-sourced estimates, and coverage can span hundreds of metres or more. Hashes show whether a file changed after collection, not whether the original was accurate. This prototype report is not a legal certificate.</p></html>

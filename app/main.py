@@ -13,7 +13,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import agent, llm, radio, scoring, synth
 from .db import Audit, Case, Device, Event, Evidence, Exclusion, Incident, Lead, Session, Signal, Step, Tower, now
-from .evidence import STORE, BadEvidence, audit, ingest, ist, verify_audit, verify_case
+from .evidence import (STORE, BadEvidence, audit, check_integrity, incident_facts, ingest, ist, verify_audit)
 
 HERE = Path(__file__).parent
 MAX_UPLOAD = 100 * 1024 * 1024
@@ -50,6 +50,13 @@ def get_case(case_id: int, db=Depends(get_db)):
 
 def as_dict(row, *skip):
     return {c.name: getattr(row, c.name) for c in row.__table__.columns if c.name not in skip}
+
+
+def save_incident(db, case, values):
+    row = Incident(case_id=case.id, **values)
+    db.add(row)
+    db.flush()
+    audit(db, case.id, case.officer, "incident.added", **incident_facts(row))
 
 
 def exclusions(db, case_id):
@@ -127,7 +134,8 @@ def load_demo(db=Depends(get_db)):
     db.add(case)
     db.flush()
     audit(db, case.id, case.officer, "case.created", title=case.title, authorisation=case.auth_ref)
-    db.add_all(Incident(case_id=case.id, **i) for i in data["incidents"])
+    for i in data["incidents"]:
+        save_incident(db, case, i)
     for kind, raw in data["files"].items():
         ingest(db, case, kind, f"synthetic_{kind}.csv", raw, "CellTrace synthetic generator", True, case.officer)
     db.commit()
@@ -160,8 +168,7 @@ def overview(case=Depends(get_case), db=Depends(get_db)):
 def add_incident(body: NewIncident, case=Depends(get_case), db=Depends(get_db)):
     if not 0 <= body.end - body.start <= 7 * 86400:
         raise HTTPException(422, "The end must be after the start, and within 7 days")
-    db.add(Incident(case_id=case.id, **body.model_dump()))
-    audit(db, case.id, case.officer, "incident.added", **body.model_dump())
+    save_incident(db, case, body.model_dump())
     db.commit()
     return {"ok": True}
 
@@ -179,20 +186,26 @@ def upload(kind: str = Form(), source: str = Form(min_length=3, max_length=200),
 
 @app.post("/api/cases/{case_id}/verify")
 def verify(case=Depends(get_case), db=Depends(get_db)):
-    files, chain = verify_case(db, case.id), verify_audit(db)
-    ok = all(f["ok"] for f in files)
-    audit(db, case.id, case.officer, "integrity.checked" if ok else "integrity.failed",
-          files=[f["filename"] for f in files if not f["ok"]] if not ok else len(files))
+    result = check_integrity(db, case.id)
+    audit(db, case.id, case.officer, "integrity.checked" if result["ok"] else "integrity.failed",
+          files=len(result["files"]), problems=result["problems"])
     db.commit()
-    return {"files": files, "audit": chain}
+    return result
 
 
 @app.post("/api/evidence/{evidence_id}/simulate-tampering")
-def tamper(evidence_id: int, db=Depends(get_db)):
-    """Demo only. Flips one bit of a stored synthetic file; calling it again undoes the change."""
+def tamper(evidence_id: int, target: str = Query("file", pattern="^(file|record)$"), db=Depends(get_db)):
+    """Demo only. Changes a synthetic file by one bit, or one database record by one second. Repeat to undo."""
     ev = db.get(Evidence, evidence_id)
     if not ev or not ev.synthetic or not db.get(Case, ev.case_id).synthetic:
         raise HTTPException(403, "Only available for the synthetic demo case")
+    if target == "record":
+        row = db.scalar(select(Event).where(Event.evidence_id == ev.id).order_by(Event.id).limit(1))
+        if not row:
+            raise HTTPException(409, "This file has no device records")
+        row.ts ^= 1
+        db.commit()
+        return {"ok": True}
     path = STORE / ev.stored_as
     raw = bytearray(path.read_bytes())
     raw[len(raw) // 2] ^= 1
@@ -313,7 +326,8 @@ def report(format: str = Query("html", pattern="^(html|json|csv)$"), case=Depend
     draft = db.scalar(select(Step).where(Step.case_id == case.id, Step.tool == "draft_report", Step.status == "done",
                                          Step.run == (leads[0].run if leads else -1)))
     stale = agent.ranking_is_stale(db, case.id)
-    files = verify_case(db, case.id)
+    check = check_integrity(db, case.id)
+    files = check["files"]
     entry = audit(db, case.id, case.officer, "report.exported", format=format)
     db.commit()
     evidence = {e.id: e for e in db.scalars(select(Evidence).where(Evidence.case_id == case.id))}
@@ -321,7 +335,7 @@ def report(format: str = Query("html", pattern="^(html|json|csv)$"), case=Depend
             "incidents": [as_dict(i) for i in scoring.incidents(db, case.id)],
             "evidence": [f | {"source": evidence[f["id"]].source, "synthetic": evidence[f["id"]].synthetic,
                               "uploaded": evidence[f["id"]].uploaded} for f in files],
-            "integrity_ok": all(f["ok"] for f in files), "audit_chain": verify_audit(db), "audit_head": entry.hash,
+            "integrity_ok": check["ok"], "integrity_problems": check["problems"], "audit_chain": verify_audit(db), "audit_head": entry.hash,
             "narrative": draft.result if draft and not stale else None,
             "ranking_stale": stale, "exclusions": exclusions(db, case.id), "leads": [as_dict(x) for x in leads]}
     if format == "json":

@@ -223,3 +223,64 @@ def test_exclusion_between_ranking_and_draft_blocks_the_draft(demo):
     client.post(f"/api/cases/{demo}/exclusions", json={"device": dev, "category": "medical", "reason": "Ambulance crew phone"})
     assert decide(s[-1]).status_code == 409
     assert decide(s[-1], approve=False).status_code == 200
+
+
+@pytest.mark.parametrize("sql,problem", [
+    ("update events set ts = ts + 40000 where id = (select max(id) from events where case_id = :c)", "imported records"),
+    ("delete from events where id = (select max(id) from events where case_id = :c)", "imported records"),
+    ("insert into events (case_id, evidence_id, row_no, device, tower_id, ts, kind) select case_id, evidence_id, "
+     "999999, device, tower_id, ts, kind from events where case_id = :c limit 1", "imported records"),
+    ("update towers set lat = lat + 0.01 where id = (select max(id) from towers where case_id = :c)", "imported records"),
+    ("update devices set imsi = 'x' where id = (select max(id) from devices where case_id = :c)", "identifiers"),
+    ("update incidents set start = start - 3600 where case_id = :c", "incidents"),
+    ("insert into exclusions (case_id, device, category, reason, created, created_by, restore_reason) select case_id, "
+     "device, 'police', 'forged', 1, 'x', '' from leads where case_id = :c limit 1", "exclusions"),
+    ("update leads set score = 1 where case_id = :c", "leads"),
+    ("update leads set status = 'rejected' where case_id = :c", "leads"),
+    ("update steps set result = '{\"summary\": \"x\"}' where case_id = :c and seq = 2", "agent results"),
+    ("update cases set auth_ref = 'OTHER' where id = :c", "case details"),
+    # changing the stored hash as well does not help, because the audit log is the reference
+    ("update evidence set sha256 = 'x' where case_id = :c", "no longer matches"),
+])
+def test_database_edits_are_detected_and_block_the_agent(demo, sql, problem):
+    investigate(demo)
+    assert client.post(f"/api/cases/{demo}/verify").json()["ok"]
+    with Session() as db:
+        assert db.execute(text(sql), {"c": demo}).rowcount
+        db.commit()
+    r = client.post(f"/api/cases/{demo}/verify").json()
+    assert not r["ok"] and problem in " ".join(r["problems"])
+    client.post(f"/api/cases/{demo}/investigate")
+    s = steps(demo)[0]
+    assert decide(s).status_code == 409
+    assert steps(demo)[0]["status"] == "proposed" and steps(demo)[0]["decided_by"] is None
+    assert "INTEGRITY FAILURE" in client.get(f"/cases/{demo}/report").text
+
+
+def test_records_borrowed_from_another_case_are_detected(demo):
+    other = client.post("/api/demo").json()["id"]
+    with Session() as db:
+        db.execute(text("insert into events (case_id, evidence_id, row_no, device, tower_id, ts, kind) select :c, "
+                        "evidence_id, row_no, device, tower_id, ts, kind from events where case_id = :o limit 1"),
+                   {"c": demo, "o": other})
+        db.commit()
+    assert not client.post(f"/api/cases/{demo}/verify").json()["ok"]
+
+
+def test_normal_use_keeps_integrity(demo):
+    investigate(demo)
+    lead = view(demo)["leads"]
+    client.post(f"/api/leads/{lead[0]['id']}/review", json={"status": "accepted", "note": "follow up"})
+    client.post(f"/api/cases/{demo}/exclusions", json={"device": lead[-1]["device"], "category": "fire",
+                                                       "reason": "Fire crew phone"})
+    client.post(f"/api/cases/{demo}/incidents", json={"label": "Extra", "lat": 13, "lon": 80, "start": 1, "end": 2})
+    client.post(f"/api/exclusions/{view(demo)['exclusions'][0]['id']}/restore", json={"reason": "Wrong crew phone"})
+    r = client.post(f"/api/cases/{demo}/verify").json()
+    assert r["ok"], r["problems"]
+
+
+def test_demo_record_change_can_be_undone(demo):
+    ev = view(demo)["evidence"][1]["id"]
+    for expected in (False, True):
+        client.post(f"/api/evidence/{ev}/simulate-tampering?target=record")
+        assert client.post(f"/api/cases/{demo}/verify").json()["ok"] is expected

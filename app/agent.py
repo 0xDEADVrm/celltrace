@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 
 from . import llm, scoring
 from .db import Case, Device, Event, Evidence, Exclusion, Lead, Step, Tower, now
-from .evidence import audit, ist, verify_case
+from .evidence import audit, check_integrity, ist, leads_hash, step_hash
 
 RULES = "Rule-based planner"
 PLAN = [  # tool, default args, rationale
@@ -241,7 +241,7 @@ def _execute(db, case, step):
     # ---- questions ----
     if tool == "evidence_status":
         files = db.scalar(select(func.count(Evidence.id)).where(Evidence.case_id == case.id))
-        return {"summary": f"All {files} evidence files match their original SHA-256 hashes"}
+        return {"summary": f"All {files} evidence files and their imported records match the audit log"}
     if tool == "incident_summary":
         towers = scoring.incident_towers(db, case.id, 300)
         counts = scoring.co_located(db, case.id, towers, 30)["devices_per_incident"]
@@ -287,13 +287,15 @@ def decide(db, step: Step, approve):
         step.status, step.result = "skipped", {"summary": "Skipped: needs " + ", ".join(lacking)}
         audit(db, case.id, "system", "step.skipped", **base, needs=lacking)
         return
-    bad = [f["filename"] for f in verify_case(db, case.id) if not f["ok"]]
-    if bad:
-        audit(db, case.id, "system", "integrity.failed", files=bad, blocked_step=step.tool)
+    if problems := check_integrity(db, case.id)["problems"]:
+        db.rollback()  # the step stays undecided
+        audit(db, case.id, "system", "integrity.failed", problems=problems, blocked_step=step.tool)
         db.commit()
-        raise Refused("Blocked: evidence no longer matches its original hash: " + ", ".join(bad))
+        raise Refused("Blocked. " + ". ".join(problems))
     audit(db, case.id, case.officer, "step.approved", **base)
     step.result = _execute(db, case, step)
     step.status = "done"
+    db.flush()
+    extra = {"leads_sha256": leads_hash(db, case.id, step.run)} if step.tool in ("rank_leads", "link_evidence") else {}
     audit(db, case.id, "agent", "step.completed", run=step.run, step=step.seq, tool=step.tool,
-          summary=step.result["summary"])
+          summary=step.result["summary"], result_sha256=step_hash(step), **extra)

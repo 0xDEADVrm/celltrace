@@ -96,17 +96,17 @@ const VIEWS = {
   evidence() {
     panel.innerHTML = `<div class="row"><h2 class="grow">Evidence</h2><button id="ver">Check integrity</button><button class="main" id="up">Add evidence</button></div><div id="vres"></div>
     ${S.evidence.map(e => `<div class="card"><div class="row"><b class="grow">E${e.id}. ${esc(e.filename)}</b>${e.synthetic ? '<span class="tag">Synthetic</span>' : ''}<span data-v="${e.id}"></span></div>
-    <p>${esc(e.source)}. ${num(e.rows)} rows imported, ${num(e.skipped)} skipped. Collected ${when(e.uploaded)}.</p><code>SHA-256 ${esc(e.sha256)}</code>${S.case.synthetic ? `<p><button data-tam="${e.id}">Demo: alter or restore stored file</button></p>` : ''}</div>`).join('') || '<p>No evidence yet. Import towers first.</p>'}`;
+    <p>${esc(e.source)}. ${num(e.rows)} rows imported, ${num(e.skipped)} skipped. Collected ${when(e.uploaded)}.</p><code>SHA-256 ${esc(e.sha256)}</code>${S.case.synthetic ? `<p><button data-tam="${e.id}">Demo: alter or restore file</button>${e.kind === 'devices' ? ` <button data-tam="${e.id}" data-target="record">Demo: alter or restore one record</button>` : ''}</p>` : ''}</div>`).join('') || '<p>No evidence yet. Import towers first.</p>'}`;
     $('#ver').onclick = () => act(async () => {
       const r = await api(`/api/cases/${S.case.id}/verify`, {});
-      r.files.forEach(f => { const e = panel.querySelector(`[data-v="${f.id}"]`); e.textContent = f.ok ? '✓ Match' : '✕ Changed'; e.className = f.ok ? 'ok' : 'bad'; });
-      const ok = r.files.every(f => f.ok);
-      $('#vres').innerHTML = `<p class="${ok ? 'ok' : 'bad'}">${ok ? '✓ All files match their original hashes.' : '✕ At least one file has changed. The agent is blocked.'}</p>`;
+      r.files.forEach(f => { const e = panel.querySelector(`[data-v="${f.id}"]`); e.textContent = f.ok ? '✓ File and records match' : f.file_ok ? '✕ Records changed' : '✕ File changed'; e.className = f.ok ? 'ok' : 'bad'; });
+      const ok = r.ok;
+      $('#vres').innerHTML = `<p class="${ok ? 'ok' : 'bad'}">${ok ? '✓ Files, imported records and saved results match the audit log.' : `✕ The agent is blocked. ${esc(r.problems.join('. '))}.`}</p>`;
     });
     $('#up').onclick = () => dialog('Add evidence', `<label>Type<select name="kind"><option value="towers">Towers (OpenCellID CSV)</option><option value="devices">Device records</option><option value="signals">Signal measurements</option></select></label>
       <label>Source<input name="source" required minlength="3" placeholder="Who supplied the file"></label><label>CSV file<input type="file" name="file" accept=".csv" required></label><label class="check"><input type="checkbox" name="synthetic" value="true"> This is synthetic data</label>`,
       f => api(`/api/cases/${S.case.id}/evidence`, f));
-    panel.querySelectorAll('[data-tam]').forEach(b => b.onclick = () => act(async () => { await api(`/api/evidence/${b.dataset.tam}/simulate-tampering`, {}); $('#vres').innerHTML = ''; panel.querySelectorAll('[data-v]').forEach(e => e.textContent = ''); }, 'Stored file changed by one bit. Run the integrity check'));
+    panel.querySelectorAll('[data-tam]').forEach(b => b.onclick = () => act(async () => { await api(`/api/evidence/${b.dataset.tam}/simulate-tampering?target=${b.dataset.target || 'file'}`, {}); $('#vres').innerHTML = ''; panel.querySelectorAll('[data-v]').forEach(e => e.textContent = ''); }, 'Changed. Run the integrity check'));
   },
   towers() {
     const known = towers.filter(t => t.frequency.known), sampled = towers.filter(t => t.has_signal);

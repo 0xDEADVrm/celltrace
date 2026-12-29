@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import insert, select
 
-from .db import DATA, Audit, Case, Device, Event, Evidence, Signal, Tower, now
+from .db import (DATA, Audit, Case, Device, Event, Evidence, Exclusion, Incident, Lead, Signal, Step, Tower,
+                 now)
 
 STORE = DATA / "evidence"
 STORE.mkdir(exist_ok=True)
@@ -78,13 +79,117 @@ def file_hash(ev):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
 
 
-def verify_case(db, case_id):
-    out = []
-    for ev in db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.id)):
+def canonical(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _rows_hash(rows):
+    h = hashlib.sha256()
+    for r in rows:
+        h.update(repr(tuple(r)).encode())
+    return h.hexdigest()
+
+
+def records_hash(db, ev_id, kind):
+    """Hash of the database rows imported from one evidence file."""
+    if kind == "towers":
+        q = select(Tower.case_id, Tower.cell_id, Tower.operator, Tower.radio, Tower.lat, Tower.lon, Tower.range_m,
+                   Tower.channel).where(Tower.evidence_id == ev_id).order_by(Tower.id)
+    elif kind == "devices":
+        q = select(Event.case_id, Event.row_no, Event.device, Tower.cell_id, Tower.case_id, Event.ts, Event.kind).join(
+            Tower, Tower.id == Event.tower_id).where(Event.evidence_id == ev_id).order_by(Event.id)
+    else:
+        q = select(Signal.row_no, Tower.cell_id, Tower.case_id, Signal.ts, Signal.rsrp, Signal.rsrq, Signal.sinr).join(
+            Tower, Tower.id == Signal.tower_id).where(Signal.evidence_id == ev_id).order_by(Signal.id)
+    return _rows_hash(db.execute(q))
+
+
+def devices_hash(db, case_id):
+    return _rows_hash(db.execute(select(Device.token, Device.imsi, Device.imei, Device.iccid).where(
+        Device.case_id == case_id).order_by(Device.id)))
+
+
+def incident_facts(i):
+    return {"id": i.id, "label": i.label, "lat": i.lat, "lon": i.lon, "start": i.start, "end": i.end}
+
+
+def step_hash(step):
+    return canonical([step.tool, step.args, step.result])
+
+
+def leads_hash(db, case_id, run):
+    return canonical([[x.rank, x.device, x.score, x.parts, x.reasons, x.counter, x.sources] for x in db.scalars(
+        select(Lead).where(Lead.case_id == case_id, Lead.run == run).order_by(Lead.id))])
+
+
+def check_integrity(db, case_id):
+    """Compare everything a ranking depends on with what the audit log recorded.
+
+    The audit log is the reference, so changing a table and its stored hash is
+    not enough. Someone who can rewrite the whole log can still defeat this,
+    which is why the newest log hash should also be kept somewhere else.
+    """
+    db.flush()
+    chain, case, problems = verify_audit(db), db.get(Case, case_id), []
+    if not chain["ok"]:
+        problems.append(f"The audit log was altered at entry {chain['broken_at']}")
+    created, collected, incs, out, reviews, steps, leads, identifiers = None, {}, {}, set(), {}, {}, {}, None
+    for a in db.scalars(select(Audit).where(Audit.case_id == case_id).order_by(Audit.id)):
+        d = a.detail
+        if a.action == "case.created":
+            created = (d["title"], d["authorisation"], a.actor)
+        elif a.action == "evidence.collected":
+            collected[d["evidence"]] = d
+            identifiers = d.get("identifiers", identifiers)
+        elif a.action == "incident.added":
+            incs[d.get("id")] = d
+        elif a.action == "device.excluded":
+            out.add(d["device"])
+        elif a.action == "device.restored":
+            out.discard(d["device"])
+        elif a.action in ("lead.accepted", "lead.rejected"):
+            reviews[d["run"], d["device"]] = (a.action[5:], d["note"])
+        elif a.action == "step.completed":
+            steps[d["run"], d["step"]] = d.get("result_sha256")
+            if "leads_sha256" in d:
+                leads[d["run"]] = d["leads_sha256"]
+    if created != (case.title, case.auth_ref, case.officer):
+        problems.append("The case details were changed")
+
+    files, evidence = [], db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.id)).all()
+    for ev in evidence:
+        log = collected.get(ev.id, {})
         current = file_hash(ev)
-        out.append({"id": ev.id, "filename": ev.filename, "expected": ev.sha256,
-                    "current": current, "ok": current == ev.sha256})
-    return out
+        file_ok = current is not None and current == ev.sha256 == log.get("sha256")
+        rows_ok = records_hash(db, ev.id, ev.kind) == log.get("records_sha256")
+        files.append({"id": ev.id, "filename": ev.filename, "expected": log.get("sha256", ev.sha256),
+                      "current": current, "file_ok": file_ok, "records_ok": rows_ok, "ok": file_ok and rows_ok})
+        if not file_ok:
+            problems.append(f"The stored file {ev.filename} no longer matches its original hash")
+        if not rows_ok:
+            problems.append(f"The imported records from {ev.filename} were changed in the database")
+    ids = [e.id for e in evidence]
+    if set(ids) != set(collected):
+        problems.append("Evidence was added or removed outside CellTrace")
+    for model, name in ((Event, "device records"), (Tower, "towers")):
+        if db.scalar(select(model.id).where(model.case_id == case_id, model.evidence_id.not_in(ids)).limit(1)):
+            problems.append(f"The database holds {name} that do not come from this case's evidence")
+    if identifiers and devices_hash(db, case_id) != identifiers:
+        problems.append("The device identifiers were changed in the database")
+    now_incs = {i.id: incident_facts(i) for i in db.scalars(select(Incident).where(Incident.case_id == case_id))}
+    if now_incs != incs:
+        problems.append("The incidents were changed outside CellTrace")
+    active = db.scalars(select(Exclusion.device).where(Exclusion.case_id == case_id, Exclusion.restored.is_(None))).all()
+    if sorted(active) != sorted(out):
+        problems.append("The exclusions were changed outside CellTrace")
+    done = {(s.run, s.seq): s for s in db.scalars(select(Step).where(Step.case_id == case_id, Step.status == "done"))}
+    if set(done) != set(steps) or any(step_hash(s) != steps[k] for k, s in done.items()):
+        problems.append("Saved agent results were changed outside CellTrace")
+    rows = db.scalars(select(Lead).where(Lead.case_id == case_id)).all()
+    if not {x.run for x in rows} <= set(leads) or any(leads_hash(db, case_id, r) != h for r, h in leads.items()) \
+            or any((x.status, x.note) != reviews.get((x.run, x.device), ("pending", "")) for x in rows):
+        problems.append("The leads or their review decisions were changed outside CellTrace")
+    return {"ok": not problems, "problems": problems, "files": files, "audit": chain}
 
 
 # ---- import ------------------------------------------------------------
@@ -122,7 +227,8 @@ def ingest(db, case: Case, kind, filename, raw: bytes, source, synthetic, actor)
     if not ev.rows:
         raise BadEvidence("No usable rows. Import towers first, and check the cell IDs and timestamps")
     (STORE / stored).write_bytes(raw)
-    audit(db, case.id, actor, "evidence.collected", evidence=ev.id, filename=ev.filename, sha256=digest,
+    extra = {"identifiers": devices_hash(db, case.id)} if kind == "devices" else {}
+    audit(db, case.id, actor, "evidence.collected", records_sha256=records_hash(db, ev.id, kind), **extra, evidence=ev.id, filename=ev.filename, sha256=digest,
           source=source, synthetic=synthetic, rows=ev.rows, skipped=ev.skipped, authorisation=case.auth_ref)
     return ev
 

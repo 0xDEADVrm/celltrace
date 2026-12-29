@@ -19,8 +19,8 @@ Open http://127.0.0.1:8000 and choose **Load demo case**. After installation it 
 3. Approve the steps, then open **Leads**. Show the reasons, points against and source rows.
 4. Exclude the second lead as a police device, with a reason. Run a new plan and show that the device leaves the ranking but stays in the report.
 5. Accept or reject a lead with a note, then open the report.
-6. In **Evidence**, alter a stored file and check integrity. Propose a new plan and try to approve a step: the agent is blocked.
-7. Restore the file and show the **Audit** tab.
+6. In **Evidence**, alter one database record and check integrity. Propose a new plan and try to approve a step: the agent is blocked.
+7. Restore the record and show the **Audit** tab.
 
 ## How it works
 
@@ -29,7 +29,7 @@ Open http://127.0.0.1:8000 and choose **Load demo case**. After installation it 
 - Score out of 100: near several incidents (50), unusual for that device (35), went inactive (15). It sets review order and is not a probability.
 - An officer can exclude a device with a verified reason to be there, such as a responder. Each exclusion needs a reason, is logged, can be reversed and always appears in the report.
 - Raw IMSI, IMEI and ICCID values are not written to the database. It keeps masked values and a keyed device code.
-- Each audit entry includes the hash of the entry before it.
+- Each audit entry includes the hash of the entry before it. Before every agent step, CellTrace compares the stored files, imported records, incidents, exclusions, leads and saved results with that log. Any mismatch blocks the agent and marks the report.
 
 ## Optional local language model
 
@@ -61,19 +61,21 @@ The model can plan steps, choose the tool for a question and write the summary. 
 .venv/bin/python evaluate.py 20
 ```
 
-On 20 synthetic cases with one planted device each:
+On 20 synthetic cases with 2,000 devices each, this is how often the planted device ranked first:
 
-| Setup | Planted device first | In the top five |
+| Method | All devices | Responder excluded by an officer |
 |---|---|---|
-| Without the routine check | 16 | 19 |
-| With the routine check | 17 | 19 |
-| With the routine check, responder excluded by an officer | 19 | 19 |
+| Simple rule: inactive first, then most incidents | **19** | 19 |
+| CellTrace score | 17 | 19 |
+| CellTrace score without the routine check | 16 | 18 |
+| CellTrace score without the inactivity check | 8 | 19 |
 
-This checks our own generator and does not predict accuracy on real records. Known weaknesses:
+**The score has not been shown to be better than a simple rule.** Equal scores are ordered by a random device code, so counts can move slightly between runs. Read the results with these limits:
 
-- CellTrace does not recognise responders by itself. Until an officer excluded it, the responder was in the top five in all 20 cases.
-- The routine check barely changed the results on this data.
-- In one case the planted device was not in the top five in any setup.
+- The test is circular. The same author wrote the score and the synthetic offender, who always goes inactive.
+- Only about 4 devices per case were near two or more incidents (12 at most), so the ranking task was easy. With 10,000 devices, a 4-case check averaged about 9. A city would produce far more.
+- CellTrace does not recognise responders by itself.
+- An offender who leaves the phone at home, uses a new phone or never goes inactive is not tested.
 
 ## Not ready for real case data
 

@@ -10,7 +10,7 @@ This assumes about 5 minutes. Check the organisers' time limit first.
 | 0:15 | Problem | Explain why location evidence is slow and risky |
 | 0:50 | Workflow | Point out the two officer steps |
 | 1:20 | Live demo | Follow the steps below |
-| 3:40 | Results | Give the numbers and say they are synthetic |
+| 3:40 | Results | Say plainly that a simple rule did as well, and what you will do about it |
 | 4:20 | Next steps | Finish with the ask |
 
 ## Live demo
@@ -21,9 +21,9 @@ Before you go on: start the app, load the demo case, and keep the slides open as
 2. Propose a plan. Read one step aloud, then approve all seven.
 3. Open **Leads**. Read one reason and one point against from the first lead.
 4. Exclude the second lead as a police device: "Matched to the duty roster".
-5. Open **Evidence**, alter the device file and check integrity.
+5. Open **Evidence**, alter one record and check integrity.
 6. Propose a new plan and try to approve step 1. CellTrace blocks it.
-7. Restore the file.
+7. Restore the record.
 
 If time is short, skip step 4. If anything fails, go to the screenshot slides and keep talking.
 
@@ -36,10 +36,10 @@ The agent plans steps, picks tools, runs them after approval, links evidence, dr
 An officer must be able to explain and repeat a score. Fixed rules give the same result each time.
 
 **Could this accuse an innocent person?**
-A score is only a review order. Each lead shows points against, and a phone does not prove who held it. In our tests, a responder reached the top five in every case until an officer excluded that device.
+A score is only a review order. Each lead shows points against, and a phone does not prove who held it. In our tests, a responder reached the shortlist in every case until an officer excluded that device.
 
 **How accurate is it on real data?**
-We do not know. We tested only on data we generated. The next step is authorised, anonymised records from closed cases.
+We do not know. We tested only on data we generated, and a simple rule ranked the planted device first in 19 of 20 cases against 17 for our score. The next step is authorised, anonymised records from closed cases.
 
 **What stops an officer from hiding a suspect's phone with an exclusion?**
 The reason, name and time are logged and appear in every report. One officer can still do it alone, so real use needs a second approval.
@@ -47,8 +47,17 @@ The reason, name and time are logged and appear in every report. One officer can
 **Would the report be accepted in court?**
 We do not claim that. It gives hashes, sources and an audit log to support the process. Legal certification and admissibility need expert review.
 
+**If a simple rule does as well, why use CellTrace?**
+The ranking is not our proven strength yet. What works today is the process: officer approval, reasons for and against, exact source rows and tamper checks. Our next test uses harder cases written by someone who has not seen the scoring.
+
+**How is this different from existing call-record analysis tools?**
+They also find common numbers across towers. We focus on showing the evidence against each lead and logging every decision. *Look up the tools the Tamil Nadu Police use and prepare a specific comparison.*
+
+**Does it work with a tower dump?**
+Only partly. A tower dump can show devices near several incidents. The routine and inactivity checks need longer records, so officers would request those for the shortlist only.
+
 **Can the audit log be faked?**
-Edits to entries are detected. Someone with full control of the machine could rebuild the whole log or remove its newest entries, so the latest hash should be stored elsewhere, for example with each exported report.
+Edits to entries, imported records, leads and saved results are detected. Someone with full control of the machine could rebuild the whole log or remove its newest entries, so the latest hash should be stored elsewhere, for example with each exported report.
 
 **How precise are the locations?**
 A tower record shows an area, often hundreds of metres or more across. The map shows estimated coverage, not an exact point.
