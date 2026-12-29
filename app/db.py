@@ -148,6 +148,20 @@ class Lead(Base):
     note: Mapped[str] = mapped_column(Text, default="")
 
 
+class Exclusion(Base):
+    """A device the officer ruled out, such as a responder. Rows are never deleted."""
+    __tablename__ = "exclusions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    case_id: Mapped[int] = mapped_column(ForeignKey("cases.id"), index=True)
+    device: Mapped[str] = mapped_column(String(20))
+    category: Mapped[str] = mapped_column(String(20))
+    reason: Mapped[str] = mapped_column(Text)
+    created: Mapped[int] = mapped_column(default=now)
+    created_by: Mapped[str] = mapped_column(String(100))
+    restored: Mapped[int | None]
+    restore_reason: Mapped[str] = mapped_column(Text, default="")
+
+
 class Audit(Base):
     __tablename__ = "audit"
     id: Mapped[int] = mapped_column(primary_key=True)

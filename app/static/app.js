@@ -42,6 +42,7 @@ function drawMap(fit) {
 }
 
 // ---- panels ----
+const KIND = {police: 'Police', medical: 'Ambulance or medical', fire: 'Fire service', bank: 'Bank or ATM staff', other: 'Other'};
 const SHOW = {done: 'Done', proposed: 'Needs approval', rejected: 'Rejected', skipped: 'Skipped'};
 function stepCard(s, next) {
   const args = Object.entries(s.args).map(([k, v]) => `${k.replace('_', ' ')}: ${v}`).join(', ');
@@ -71,11 +72,23 @@ const VIEWS = {
     const P = [['coincidence', 'Near several incidents', '#257de0'], ['unusual', 'Unusual for this device', '#f47230'], ['silence', 'Went inactive', '#00b894']];
     panel.innerHTML = `<div class="row"><h2 class="grow">Device leads for review</h2><a href="/cases/${S.case.id}/report" target="_blank">Report</a><a href="/cases/${S.case.id}/report?format=json">JSON</a><a href="/cases/${S.case.id}/report?format=csv">CSV</a></div>
     <p class="dim">The score sets review order. It is not a probability of involvement and does not identify who held the device.</p>
+    ${S.ranking_stale ? '<p class="note"><b>Exclusions changed after this ranking.</b> Propose a new plan to update the leads and report summary.</p>' : ''}
     ${S.leads.length ? `<p><small>${P.map(p => `<i class="k" style="background:${p[2]}"></i>${p[1]}`).join(' ')}</small></p>` : '<p>No leads yet. Approve an investigation plan first.</p>'}
     ${S.leads.map(x => `<div class="card ${x.id === selected ? 'sel' : ''}"><div class="row"><span class="score">${x.score}</span><div class="grow"><b>${x.rank}. ${esc(x.device)}</b><br><small>IMSI ${esc(x.imsi)}, IMEI ${esc(x.imei)}<br>ICCID ${esc(x.iccid)}</small></div><span class="tag">${esc(x.status)}</span><button data-map="${x.id}">Show on map</button></div>
     <div class="bar">${P.map(p => `<i title="${p[1]}: ${x.parts[p[0]]}" style="width:${x.parts[p[0]]}%;background:${p[2]}"></i>`).join('')}</div><small>${P.map(p => `${p[1]} ${x.parts[p[0]]}`).join(', ')}</small>
     <div class="two"><div><b>Reasons</b><ul>${x.reasons.map(r => `<li>${esc(r)}`).join('')}</ul></div><div><b>Points against</b><ul>${x.counter.map(r => `<li>${esc(r)}`).join('')}</ul></div></div>
-    ${sources(x.sources)}${x.note ? `<p>Officer note: ${esc(x.note)}</p>` : ''}<div class="row"><button data-rev="accepted" data-id="${x.id}">Accept for follow-up</button><button data-rev="rejected" data-id="${x.id}">Reject</button></div></div>`).join('')}`;
+    ${sources(x.sources)}${x.note ? `<p>Officer note: ${esc(x.note)}</p>` : ''}<div class="row"><button data-rev="accepted" data-id="${x.id}">Accept for follow-up</button><button data-rev="rejected" data-id="${x.id}">Reject</button><button data-exc="${esc(x.device)}">Exclude known device</button></div></div>`).join('')}
+    <div class="row"><h3 class="grow">Excluded devices</h3><button data-exc="">Exclude by device code</button></div>
+    <p class="dim">For devices with a verified reason to be there, such as responders. Exclusions are logged and always appear in the report.</p>
+    ${S.exclusions.map(x => `<div class="card"><div class="row"><b class="grow">${esc(x.device)}</b><span class="tag">${x.restored ? 'Restored' : 'Excluded'}</span></div>
+    <p>${KIND[x.category]}: ${esc(x.reason)}<br><small>${esc(x.created_by)}, ${when(x.created)}</small></p>${x.restored ? `<p>Restored ${when(x.restored)}: ${esc(x.restore_reason)}</p>` : `<button data-res="${x.id}">Restore</button>`}</div>`).join('') || '<p>None.</p>'}`;
+    panel.querySelectorAll('[data-exc]').forEach(b => b.onclick = () => dialog('Exclude device',
+      `<label>Device code<input name="device" required pattern="\\s*[Dd][Ee][Vv]-[0-9A-Fa-f]{10}\\s*" value="${b.dataset.exc}" ${b.dataset.exc ? 'readonly' : ''} placeholder="DEV-0123456789"></label>
+      <label>Type<select name="category">${Object.entries(KIND).map(k => `<option value="${k[0]}">${k[1]}</option>`).join('')}</select></label>
+      <label>How was this verified?<textarea name="reason" required minlength="10" placeholder="Example: matched to the duty roster for that night"></textarea></label>`,
+      f => api(`/api/cases/${S.case.id}/exclusions`, Object.fromEntries(f))));
+    panel.querySelectorAll('[data-res]').forEach(b => b.onclick = () => dialog('Restore device', '<label>Reason<textarea name="reason" required minlength="10"></textarea></label>',
+      f => api(`/api/exclusions/${b.dataset.res}/restore`, {reason: f.get('reason')})));
     panel.querySelectorAll('[data-map]').forEach(b => b.onclick = () => { selected = +b.dataset.map; drawMap(); const y = panel.scrollTop; VIEWS.leads(); panel.scrollTop = y; });
     panel.querySelectorAll('[data-rev]').forEach(b => b.onclick = () => dialog(b.dataset.rev === 'accepted' ? 'Accept lead for follow-up' : 'Reject lead',
       '<label>Reason<textarea name="note" required minlength="3"></textarea></label>', f => api(`/api/leads/${b.dataset.id}/review`, {status: b.dataset.rev, note: f.get('note')})));

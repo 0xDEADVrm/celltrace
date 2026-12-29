@@ -176,3 +176,50 @@ def test_audit_chain_detects_edits(demo):
         db.execute(text("update audit set detail=:d where id=:i"), {"d": row.detail, "i": row.id})
         db.commit()
     assert not chain["ok"] and chain["broken_at"] == row.id
+
+
+def test_exclusion_is_logged_visible_and_reversible(demo):
+    investigate(demo)
+    first = view(demo)["leads"][0]
+    dev, url = first["device"], f"/api/cases/{demo}/exclusions"
+    body = {"device": dev, "category": "police", "reason": "Matched to the duty roster"}
+    assert client.post(url, json=body | {"reason": "ok"}).status_code == 422
+    assert client.post(url, json=body | {"device": "DEV-0000000000"}).status_code == 409
+    assert client.post(url, json=body).status_code == 200
+    assert client.post(url, json=body).status_code == 409
+    v = view(demo)
+    assert dev not in [x["device"] for x in v["leads"]] and v["ranking_stale"]
+    r = client.post(f"/api/leads/{first['id']}/review", json={"status": "accepted", "note": "test"})
+    assert r.status_code == 409
+    html = client.get(f"/cases/{demo}/report").text
+    assert "Matched to the duty roster" in html and "Exclusions changed after this ranking" in html
+    assert "No approved draft" in html  # the old summary may name the excluded device
+    assert f"{dev},,excluded" in client.get(f"/cases/{demo}/report?format=csv").text
+
+    investigate(demo)
+    v = view(demo)
+    assert dev not in [x["device"] for x in v["leads"]] and not v["ranking_stale"]
+    assert dev in next(s for s in steps(demo) if s["tool"] == "rank_leads")["result"]["summary"]
+    client.post(f"/api/cases/{demo}/ask", json={"question": f"Why is {dev} ranked?"})
+    decide(steps(demo)[0])
+    assert "was excluded by Demo Officer" in steps(demo)[0]["result"]["summary"]
+
+    x = v["exclusions"][0]["id"]
+    assert client.post(f"/api/exclusions/{x}/restore", json={"reason": "Roster entry was wrong"}).status_code == 200
+    assert client.post(f"/api/exclusions/{x}/restore", json={"reason": "Roster entry was wrong"}).status_code == 409
+    assert view(demo)["ranking_stale"]
+    investigate(demo)
+    assert dev in [x["device"] for x in view(demo)["leads"]]
+    log = client.get(f"/api/cases/{demo}/audit").json()
+    assert log["chain"]["ok"] and {"device.excluded", "device.restored"} <= {e["action"] for e in log["entries"]}
+
+
+def test_exclusion_between_ranking_and_draft_blocks_the_draft(demo):
+    client.post(f"/api/cases/{demo}/investigate")
+    s = steps(demo)
+    for x in s[:-1]:
+        decide(x)
+    dev = view(demo)["leads"][0]["device"]
+    client.post(f"/api/cases/{demo}/exclusions", json={"device": dev, "category": "medical", "reason": "Ambulance crew phone"})
+    assert decide(s[-1]).status_code == 409
+    assert decide(s[-1], approve=False).status_code == 200

@@ -8,7 +8,7 @@ import re
 from sqlalchemy import func, select
 
 from . import llm, scoring
-from .db import Case, Device, Event, Evidence, Lead, Step, Tower
+from .db import Case, Device, Event, Evidence, Exclusion, Lead, Step, Tower, now
 from .evidence import audit, ist, verify_case
 
 RULES = "Rule-based planner"
@@ -123,9 +123,41 @@ def _done(db, step, tool):
     return s.result if s and s.status == "done" else None
 
 
+def active_exclusions(db, case_id):
+    return {x.device: x for x in db.scalars(select(Exclusion).where(
+        Exclusion.case_id == case_id, Exclusion.restored.is_(None)).order_by(Exclusion.id))}
+
+
 def latest_leads(db, case_id):
+    """Leads from the newest ranking, without devices the officer has excluded."""
     run = db.scalar(select(func.max(Lead.run)).where(Lead.case_id == case_id))
-    return db.scalars(select(Lead).where(Lead.case_id == case_id, Lead.run == run).order_by(Lead.rank)).all()
+    return db.scalars(select(Lead).where(
+        Lead.case_id == case_id, Lead.run == run, Lead.device.not_in(active_exclusions(db, case_id))
+    ).order_by(Lead.rank)).all()
+
+
+def ranking_is_stale(db, case_id):
+    """True if exclusions changed after the newest completed ranking."""
+    step = db.scalar(select(Step).where(Step.case_id == case_id, Step.tool == "rank_leads", Step.status == "done")
+                     .order_by(Step.run.desc()).limit(1))
+    return bool(step) and set(step.result.get("excluded", [])) != set(active_exclusions(db, case_id))
+
+
+def exclude(db, case: Case, device, category, reason):
+    device = device.strip().upper()
+    if not db.scalar(select(Device.id).where(Device.case_id == case.id, Device.token == device)):
+        raise Refused(f"{device} does not exist in this case")
+    if device in active_exclusions(db, case.id):
+        raise Refused(f"{device} is already excluded")
+    db.add(Exclusion(case_id=case.id, device=device, category=category, reason=reason, created_by=case.officer))
+    audit(db, case.id, case.officer, "device.excluded", device=device, category=category, reason=reason)
+
+
+def restore(db, case: Case, exclusion: Exclusion, reason):
+    if exclusion.restored is not None:
+        raise Refused(f"{exclusion.device} has already been restored")
+    exclusion.restored, exclusion.restore_reason = now(), reason
+    audit(db, case.id, case.officer, "device.restored", device=exclusion.device, reason=reason)
 
 
 def _sources(db, event_ids):
@@ -185,10 +217,14 @@ def _execute(db, case, step):
             return {"silence": quiet, "summary": f"{sum(q['silent'] for q in quiet.values())} of {len(found)} "
                                                  "devices went quiet after the last incident"}
         base, quiet = _done(db, step, "check_routine"), _done(db, step, "check_inactivity")
+        out = active_exclusions(db, case.id)
+        dropped = [d for d in found if d in out]
+        found = {d: h for d, h in found.items() if d not in out}
         ranked = scoring.rank(db, case.id, found, base and base["baseline"], quiet and quiet["silence"], a["limit"])
         for n, x in enumerate(ranked, 1):
             db.add(Lead(case_id=case.id, run=step.run, rank=n, **x))
-        return {"summary": f"{len(ranked)} leads ranked for review"}
+        note = f". {len(dropped)} left out by officer exclusion: {', '.join(dropped)}" if dropped else ""
+        return {"excluded": sorted(out), "summary": f"{len(ranked)} leads ranked for review{note}"}
     if tool == "link_evidence":
         found, total = _done(db, step, "find_co_located")["candidates"], 0
         for lead in db.scalars(select(Lead).where(Lead.case_id == case.id, Lead.run == step.run)):
@@ -196,8 +232,9 @@ def _execute(db, case, step):
             total += len(lead.sources)
         return {"summary": f"{total} source rows linked"}
     if tool == "draft_report":
-        leads = db.scalars(select(Lead).where(Lead.case_id == case.id, Lead.run == step.run)
-                           .order_by(Lead.rank)).all()
+        leads = latest_leads(db, case.id)
+        if ranking_is_stale(db, case.id):
+            raise Refused("Exclusions changed after the ranking. Reject this step and propose a new plan")
         text, author = _narrative(db, case, leads)
         return {"narrative": text, "author": author, "summary": f"Draft ready ({author})"}
 
@@ -219,6 +256,9 @@ def _execute(db, case, step):
         return {"summary": f"{device} does not exist in this case"}
     if tool == "explain_lead":
         lead = next((x for x in leads if x.device == device), None)
+        out = active_exclusions(db, case.id).get(device)
+        if out:
+            return {"summary": f"{device} was excluded by {out.created_by} ({out.category}): {out.reason}"}
         if not lead:
             return {"summary": f"{device} is not in the current leads"}
         return {"summary": f"Score {lead.score:g}/100. For: {'; '.join(lead.reasons)}. Against: "

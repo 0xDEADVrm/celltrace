@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import agent, llm, radio, scoring, synth
-from .db import Audit, Case, Device, Event, Evidence, Incident, Lead, Session, Signal, Step, Tower, now
+from .db import Audit, Case, Device, Event, Evidence, Exclusion, Incident, Lead, Session, Signal, Step, Tower, now
 from .evidence import STORE, BadEvidence, audit, ingest, ist, verify_audit, verify_case
 
 HERE = Path(__file__).parent
@@ -52,6 +52,11 @@ def as_dict(row, *skip):
     return {c.name: getattr(row, c.name) for c in row.__table__.columns if c.name not in skip}
 
 
+def exclusions(db, case_id):
+    return [as_dict(x) for x in db.scalars(
+        select(Exclusion).where(Exclusion.case_id == case_id).order_by(Exclusion.id.desc()))]
+
+
 class NewCase(BaseModel):
     title: str = Field(min_length=3, max_length=200)
     officer: str = Field(min_length=2, max_length=100)
@@ -73,6 +78,16 @@ class Decision(BaseModel):
 class Review(BaseModel):
     status: str = Field(pattern="^(accepted|rejected)$")
     note: str = Field(min_length=3, max_length=1000)
+
+
+class NewExclusion(BaseModel):
+    device: str = Field(pattern=r"^\s*[Dd][Ee][Vv]-[0-9A-Fa-f]{10}\s*$")
+    category: str = Field(pattern="^(police|medical|fire|bank|other)$")
+    reason: str = Field(min_length=10, max_length=1000)
+
+
+class Restore(BaseModel):
+    reason: str = Field(min_length=10, max_length=1000)
 
 
 class Question(BaseModel):
@@ -132,7 +147,8 @@ def overview(case=Depends(get_case), db=Depends(get_db)):
     for x in agent.latest_leads(db, case.id):
         dev = db.scalar(select(Device).where(Device.case_id == case.id, Device.token == x.device))
         leads.append(as_dict(x) | {"imsi": dev.imsi, "imei": dev.imei, "iccid": dev.iccid})
-    return {"case": as_dict(case), "steps": steps, "leads": leads,
+    return {"case": as_dict(case), "steps": steps, "leads": leads, "exclusions": exclusions(db, case.id),
+            "ranking_stale": agent.ranking_is_stale(db, case.id),
             "incidents": [as_dict(i) for i in scoring.incidents(db, case.id)],
             "evidence": [as_dict(e, "stored_as") for e in db.scalars(
                 select(Evidence).where(Evidence.case_id == case.id).order_by(Evidence.id))],
@@ -214,8 +230,27 @@ def review(lead_id: int, body: Review, db=Depends(get_db)):
     if not lead:
         raise HTTPException(404, "Lead not found")
     case = db.get(Case, lead.case_id)
+    if lead.device in agent.active_exclusions(db, case.id):
+        raise agent.Refused("This device is excluded. Restore it before reviewing it")
     lead.status, lead.note = body.status, body.note
     audit(db, case.id, case.officer, f"lead.{body.status}", device=lead.device, run=lead.run, note=body.note)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/cases/{case_id}/exclusions")
+def exclude(body: NewExclusion, case=Depends(get_case), db=Depends(get_db)):
+    agent.exclude(db, case, body.device, body.category, body.reason)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/exclusions/{exclusion_id}/restore")
+def restore(exclusion_id: int, body: Restore, db=Depends(get_db)):
+    row = db.get(Exclusion, exclusion_id)
+    if not row:
+        raise HTTPException(404, "Exclusion not found")
+    agent.restore(db, db.get(Case, row.case_id), row, body.reason)
     db.commit()
     return {"ok": True}
 
@@ -277,6 +312,7 @@ def report(format: str = Query("html", pattern="^(html|json|csv)$"), case=Depend
     leads = agent.latest_leads(db, case.id)
     draft = db.scalar(select(Step).where(Step.case_id == case.id, Step.tool == "draft_report", Step.status == "done",
                                          Step.run == (leads[0].run if leads else -1)))
+    stale = agent.ranking_is_stale(db, case.id)
     files = verify_case(db, case.id)
     entry = audit(db, case.id, case.officer, "report.exported", format=format)
     db.commit()
@@ -286,7 +322,8 @@ def report(format: str = Query("html", pattern="^(html|json|csv)$"), case=Depend
             "evidence": [f | {"source": evidence[f["id"]].source, "synthetic": evidence[f["id"]].synthetic,
                               "uploaded": evidence[f["id"]].uploaded} for f in files],
             "integrity_ok": all(f["ok"] for f in files), "audit_chain": verify_audit(db), "audit_head": entry.hash,
-            "narrative": draft.result if draft else None, "leads": [as_dict(x) for x in leads]}
+            "narrative": draft.result if draft and not stale else None,
+            "ranking_stale": stale, "exclusions": exclusions(db, case.id), "leads": [as_dict(x) for x in leads]}
     if format == "json":
         return JSONResponse(data, headers={"Content-Disposition": f"attachment; filename=celltrace-{case.id}.json"})
     if format == "csv":
@@ -298,6 +335,10 @@ def report(format: str = Query("html", pattern="^(html|json|csv)$"), case=Depend
             w.writerow(map(_safe, [data["synthetic"], data["integrity_ok"], x.rank, x.device, x.score, x.status,
                                    x.note, " | ".join(x.reasons), " | ".join(x.counter),
                                    " | ".join(s["ref"] for s in x.sources)]))
+        for x in data["exclusions"]:
+            if x["restored"] is None:
+                w.writerow(map(_safe, [data["synthetic"], data["integrity_ok"], "", x["device"], "", "excluded",
+                                       f"{x['category']}: {x['reason']}", "", "", ""]))
         return Response(f.getvalue(), media_type="text/csv",
                         headers={"Content-Disposition": f"attachment; filename=celltrace-{case.id}.csv"})
     return HTMLResponse(pages.get_template("report.html").render(**data))
